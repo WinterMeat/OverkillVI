@@ -1,9 +1,9 @@
 # Overkill VI
 
 A [VISE](https://github.com/letilav0/VISE) plugin for **GTA VI 1.0.2.1** that makes
-heavy damage tear people apart. Hit someone directly with a tank shell, rocket or
-grenade, or plough into them with a car, and they lose their head, arms and legs
-instead of just falling over.
+heavy damage tear people apart. A direct hit from a tank shell, rocket or grenade
+blows them to pieces. A big hit on an arm, leg or head (a gunshot, a car, a blast)
+takes off just that limb.
 
 It uses the game's own dismemberment system, so the gore is the game's native
 effect. It adds no models or textures.
@@ -17,11 +17,22 @@ did it:
 - **Explosion:** an explosion within 8 m of the ped (tank shells, rockets, grenades,
   sticky bombs, exploding cars and so on).
 - **Vehicle:** the ped was hit by any vehicle (run over or rammed).
+- **Gunshot or anything else:** any other cause, such as gunshots or melee.
 
-If either one matches, Overkill asks the game's dismemberment manager to remove the
-head and both arms and legs. Explosions throw the pieces harder than vehicle hits.
-The player is never affected, and ordinary gunfire is ignored unless you turn on
-**Any huge hit**.
+Overkill then Overkill reads which bone the game recorded for the hit and
+decides what comes off:
+
+| The hit | What comes off |
+| --- | --- |
+| An explosion within 3 m of the body (a direct hit) | Head, both arms and both legs |
+| A hit on the head | The head |
+| A hit anywhere on an arm or leg | That whole arm or leg |
+| An explosion or vehicle hit to the torso that takes 90% of max health | Head, both arms and both legs |
+| Any other hit to the torso, including gunshots | Nothing |
+| Anything else | Nothing |
+
+Hits on fingers, toes or the face count as the nearest limb. The player is never
+affected.
 
 ## Requirements
 
@@ -31,7 +42,7 @@ The player is never affected, and ordinary gunfire is ignored unless you turn on
 
 ## Install
 
-1. Download `OverkillVI-0.1.0.zip` from
+1. Download `OverkillVI-0.2.1.zip` from
    [Releases](https://github.com/WinterMeat/OverkillVI/releases/latest).
 2. Copy `overkill.asi`, and optionally `overkill.ini`, into your VISE `plugins`
    folder (for VODKA: `%LOCALAPPDATA%\VODKA\plugins`).
@@ -41,7 +52,7 @@ The player is never affected, and ordinary gunfire is ignored unless you turn on
 `vise.log` should contain:
 
 ```text
-[INFO] overkill 0.1.0: dismemberment signatures verified; explosions=1 vehicles=1 any=0 share=0.50
+[INFO] overkill 0.2.1: dismemberment signatures verified; explosions=1 vehicles=1 gunshots=1 share=0.50 only_hit_limb=1
 [INFO] loaded plugin 'overkill.asi'
 ```
 
@@ -53,17 +64,22 @@ Changes apply immediately and are saved to `plugins\overkill.ini`:
 | Setting | INI key | Default | What it does |
 | --- | --- | --- | --- |
 | Overkill dismemberment | `Enabled` | `true` | Master switch. |
+| Only the hit limb comes off | `OnlyHitLimb` | `true` | Off: every cut removes head, arms and legs, as in 0.1.0. |
 | Explosions tear bodies apart | `Explosions` | `true` | Explosion kills and heavy explosion hits. |
 | Hard vehicle hits tear bodies apart | `Vehicles` | `true` | Being run over or rammed hard. |
-| Any huge hit tears bodies apart | `AnyHeavyHit` | `false` | Any cause, if one hit takes `AnyHeavyHitShare` (90%) of health. Includes gunshots, so most headshots will burst. |
-| Damage needed | `HealthShare` | `0.50` | Share of max health that one explosion or vehicle hit must remove. Lower values mean more bursts. |
-| (INI only) | `ExplosionRadius` | `8.0` | How close an explosion must be, in metres. |
-| Log each burst | `Logging` | `false` | Writes one line per burst, and per ignored big hit, to `vise.log`. |
+| Gunshots and other big hits count | `Gunshots` | `true` | Gunshots, melee and any other cause, using the same damage threshold. |
+| Damage needed | `HealthShare` | `0.50` | Share of max health one hit must remove before anything comes off. Lower values mean more cuts. |
+| (INI only) | `PreciseCuts` | `false` | Experimental: cut at the hand, forearm, calf or foot that was hit, not the whole limb. The game may not show these cuts. |
+| (INI only) | `ExplosionRadius` | `8.0` | How close an explosion must be to count, in metres. |
+| (INI only) | `DirectBlastRadius` | `3.0` | An explosion this close (in metres) tears the whole body apart. |
+| (INI only) | `TorsoBurstShare` | `0.90` | Share of max health an explosion or vehicle hit to the torso must remove to tear the whole body apart. |
+| Log each burst | `Logging` | `false` | Writes one line per burst (with the part hit), and per ignored big hit, to `vise.log`. |
 
 With logging on, each burst looks like:
 
 ```text
-[INFO] overkill: explosion took 150 of 150 health -> dismember accepted
+[INFO] overkill: explosion took 150 of 150 health (bone 0x6686685C) -> whole body (direct blast): accepted
+[INFO] overkill: gunshot/hit took 150 of 150 health (bone 0x34C53E77) -> head: accepted
 ```
 
 ## Build
