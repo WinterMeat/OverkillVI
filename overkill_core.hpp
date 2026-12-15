@@ -40,7 +40,7 @@
 
 namespace overkill {
 
-inline constexpr const char* kVersion = "0.3.2";
+inline constexpr const char* kVersion = "0.4.0";
 
 namespace {
 
@@ -52,21 +52,38 @@ uintptr_t g_base = 0;
 double g_time = 0;
 char g_ini[MAX_PATH * 2] = {};
 
+// kill cam kinds, in Config::cam_on / cam_chance order (ini keys KillCam<Kind> and KillCam<Kind>Chance)
+enum KillKind { KillDriving, KillHeadshot, KillGunshot, KillExplosion, KillBleedOut };
+constexpr const char* kKillKinds[5] = {"Driving", "Headshot", "Gunshot", "Explosion", "BleedOut"};
+constexpr const char* kKillNames[5] = {"driving", "headshot", "gunshot", "explosion", "bleed-out"};
+
 struct Config {
     bool enabled = true;
     bool explosions = true;
     bool vehicles = true;
     bool gunshots = true;        // gunshots and any other cause
     float share = 0.5f;          // fraction of max health lost in one tick
-    bool precise_cuts = false;   // cut at hand/forearm/calf/foot (unverified visually)
     float explosion_radius = 8.f;
-    bool only_hit_limb = true;    // false: every burst removes head, arms and legs (0.1.0 behaviour)
     float burst_radius = 3.f;     // explosion this close = direct hit, whole body goes
-    float torso_burst_share = .9f; // explosion/vehicle torso hit this big = whole body goes
     bool fatal_cuts = true;     // head or burst: instant death; leg: drop and bleed out
     float bleed_seconds = 15.f; // how long someone who lost a leg takes to bleed out
     bool blood_pools = true;    // pool blood on the floor where bodies land
     int blood_amount = 6;       // pools per whole-body burst (limb cuts get fewer)
+    bool dying = true;          // maimed or badly hurt peds go down into the game's dying state (crawl, bleed out)
+    int dying_level = 5;        // injury level held while dying (0..6)
+    float slowmo_speed = .15f;
+    float slowmo_seconds = .65f;
+    float slowmo_recover = .25f;
+    float slowmo_cooldown = 2.f;
+    bool kill_cam = true;        // kill cam: your kills slow the game and a camera watches the victim die
+    float killcam_seconds = 1.5f; // how long the kill cam holds (slow motion lasts at least this long)
+    // which kills set it off, and how likely (percent): driving, headshot, other gunshot, explosion, bleed-out
+    bool cam_on[5] = {true, true, true, true, false};
+    float cam_chance[5] = {85.f, 100.f, 60.f, 85.f, 50.f};
+    float cam_seconds[5] = {1.5f, 1.5f, 1.5f, 1.5f, 1.5f}; // how long it lingers, per kind
+    bool full_limbs = true;     // gunshots remove the piece they hit (game's own path, mask unlocked)
+    bool post_mortem = true;    // allow cuts long after death
+    float bullet_chance = 75.f; // gunshot dismemberment chance, %; 0 = the game's own roll
     bool log = false;
 } g_cfg;
 
@@ -230,6 +247,120 @@ int submit(uint32_t victim, uint32_t attacker, uint64_t limbs, float up, float s
 }
 } // namespace game
 
+// ------------------------------------------------------------------ native gore switches (1.0.2.1)
+// Three switches in the game's own dismemberment code, the ones GoreVI by Ridz showed can be turned on
+// (found by Ridz; written anew here against the game's code, nothing of GoreVI's is used):
+//  - bullet chance: the call that rolls a gunshot's dismemberment probability returns a fixed chance instead;
+//  - full limbs: the gunshot path stops masking the limbs it may remove (and rdx,[rcx+60h] -> mov rdx,[rcx+60h]),
+//    so the piece the bullet hit (hand, forearm, foot, calf...) comes off;
+//  - post-mortem: the "more than 10 s after death" refusal is skipped.
+// Each is written only where the game's bytes are exactly the original ones, with one aligned 8-byte store, and
+// put back on stop. If another mod (GoreVI) already changed them, they are left alone.
+namespace native_gore {
+constexpr uintptr_t chance_site = 0x026D8970; // ... c5 f8 28 d6 | e8 <rel32 -> 0x1ACEE60> | 48 8b
+constexpr uint8_t chance_orig[8] = {0xD6, 0xE8, 0xEA, 0x64, 0x3F, 0xFF, 0x48, 0x8B};
+constexpr uintptr_t limbs_site = 0x026D8BD8;  // 00 | 48 23 51 60 | e8 6e 5f
+constexpr uint8_t limbs_orig[8] = {0x00, 0x48, 0x23, 0x51, 0x60, 0xE8, 0x6E, 0x5F};
+constexpr uintptr_t death_site = 0x033AB0F8;  // 27 00 00 | 7f c7 (jg) | 48 89 f1
+constexpr uint8_t death_orig[8] = {0x27, 0x00, 0x00, 0x7F, 0xC7, 0x48, 0x89, 0xF1};
+
+struct Site { uintptr_t at = 0; uint64_t orig = 0; bool on = false; };
+Site g_chance, g_limbs, g_death;
+uint8_t* g_stub = nullptr; // movss xmm0,[rip+1]; ret; <float chance>
+
+void* alloc_near(uintptr_t site, size_t size)
+{
+    SYSTEM_INFO si{};
+    GetSystemInfo(&si);
+    const uintptr_t gran = si.dwAllocationGranularity ? si.dwAllocationGranularity : 0x10000;
+    for (uintptr_t delta = gran; delta < 0x70000000ull; delta += gran * 16)
+        for (int sign = 1; sign >= -1; sign -= 2) {
+            uintptr_t hint = ((sign > 0) ? site + delta : site - delta) & ~(gran - 1);
+            if (hint < 0x10000) continue;
+            void* mem = VirtualAlloc(reinterpret_cast<void*>(hint), size, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+            if (!mem) continue;
+            const auto d = reinterpret_cast<intptr_t>(mem) - static_cast<intptr_t>(site);
+            if (d > INT32_MIN / 2 && d < INT32_MAX / 2) return mem;
+            VirtualFree(mem, 0, MEM_RELEASE);
+        }
+    return nullptr;
+}
+
+bool store8(uintptr_t at, uint64_t value)
+{
+    DWORD old = 0;
+    if (!VirtualProtect(reinterpret_cast<void*>(at), 8, PAGE_EXECUTE_READWRITE, &old)) return false;
+    InterlockedExchange64(reinterpret_cast<volatile LONG64*>(at), static_cast<LONG64>(value));
+    VirtualProtect(reinterpret_cast<void*>(at), 8, old, &old);
+    FlushInstructionCache(GetCurrentProcess(), reinterpret_cast<void*>(at), 8);
+    return true;
+}
+
+// Writes `value` over the 8 bytes at base+rva if they are exactly `orig`.
+const char* apply(Site& s, uintptr_t rva, const uint8_t (&orig)[8], uint64_t value)
+{
+    if (s.on) return "on";
+    uint64_t now = 0, want = 0;
+    std::memcpy(&want, orig, 8);
+    if (!rd(g_base + rva, now)) return "unreadable";
+    if (now != want) return "already changed (GoreVI installed?)";
+    if (!store8(g_base + rva, value)) return "write failed";
+    s = {g_base + rva, want, true};
+    return "on";
+}
+void undo(Site& s)
+{
+    if (s.on) store8(s.at, s.orig);
+    s.on = false;
+}
+
+void set_chance(float chance)
+{
+    if (g_stub) std::memcpy(g_stub + 9, &chance, 4);
+}
+
+void enable(bool full_limbs, bool post_mortem, float bullet_chance)
+{
+    if (full_limbs) {
+        uint64_t v; std::memcpy(&v, limbs_orig, 8);
+        reinterpret_cast<uint8_t*>(&v)[2] = 0x8B; // and -> mov
+        logf(VISE_LOG_INFO, "overkill: full limbs from gunshots: %s", apply(g_limbs, limbs_site, limbs_orig, v));
+    }
+    if (post_mortem) {
+        uint64_t v; std::memcpy(&v, death_orig, 8);
+        reinterpret_cast<uint8_t*>(&v)[3] = 0x90; reinterpret_cast<uint8_t*>(&v)[4] = 0x90;
+        logf(VISE_LOG_INFO, "overkill: cuts long after death: %s", apply(g_death, death_site, death_orig, v));
+    }
+    if (bullet_chance > 0.f) {
+        const uintptr_t call_at = g_base + chance_site + 1;
+        if (!g_stub) {
+            g_stub = static_cast<uint8_t*>(alloc_near(call_at, 64));
+            if (g_stub) {
+                const uint8_t code[] = {0xF3, 0x0F, 0x10, 0x05, 0x01, 0x00, 0x00, 0x00, 0xC3, 0, 0, 0, 0};
+                std::memcpy(g_stub, code, sizeof code);
+            }
+        }
+        if (!g_stub) {
+            logf(VISE_LOG_WARN, "overkill: gunshot chance: no memory near the game");
+        } else {
+            set_chance(bullet_chance / 100.f);
+            uint64_t v; std::memcpy(&v, chance_orig, 8);
+            const int32_t rel = static_cast<int32_t>(reinterpret_cast<intptr_t>(g_stub) - static_cast<intptr_t>(call_at + 5));
+            std::memcpy(reinterpret_cast<uint8_t*>(&v) + 2, &rel, 4);
+            logf(VISE_LOG_INFO, "overkill: gunshot dismemberment chance %.0f%%: %s", bullet_chance,
+                 apply(g_chance, chance_site, chance_orig, v));
+        }
+    }
+}
+
+void disable()
+{
+    undo(g_chance);
+    undo(g_limbs);
+    undo(g_death);
+}
+} // namespace native_gore
+
 // ------------------------------------------------------------------ hit limb
 
 using vise::game::joaat32;
@@ -331,6 +462,166 @@ struct Rng {
 };
 
 
+// ------------------------------------------------------------------ kill slow motion
+//
+// A nearby kill slows the game briefly, then eases back to normal speed. Only when the game is running at
+// normal speed (Quicksilver's slow world, time stop or anything else changing game speed wins), and it stops
+// at once, without touching the speed, if someone else changes it meanwhile.
+namespace slowmo {
+constexpr uintptr_t scale_rva = 0x06DF5B80;      // the game's current time scale (float)
+constexpr uintptr_t scale_lock_rva = 0x098F8278; // SET_TIME_SCALE's lock byte (as Quicksilver clears it)
+bool active = false;
+double started = 0, next_allowed = 0, last_shot = -100, cam_last = 0;
+float last_set = 1.f, hold = 0;
+uint32_t rng = 0x5EED1234u;
+
+// kill cam
+constexpr uint64_t POINT_CAM_AT_ENTITY = 0xF8B2C59E03D79819ull; // (cam, entity, Vec3 offset, bool), 1.0.2.1 handler
+constexpr uint64_t SET_CAM_ACTIVE_WITH_INTERP = 0x783E537074EA51D6ull; // (to, from, ms, ease pos, ease rot)
+constexpr uint64_t IS_CAM_INTERPOLATING = 0x55E842D4A87070E3ull; // (cam) -> bool
+constexpr uint64_t HAS_DAMAGED_BY_ENTITY = 0xEEBC537984918413ull; // (entity, entity, bool, bool) -> bool
+int32_t cam = 0, cam_end = 0;
+bool cam_checked = false;
+
+bool read_scale(float& out)
+{
+    return rd(g_base + scale_rva, out) && std::isfinite(out);
+}
+void set_scale(float v)
+{
+    uint8_t* lock = reinterpret_cast<uint8_t*>(g_base + scale_lock_rva);
+    DWORD old = 0;
+    if (VirtualProtect(lock, 1, PAGE_READWRITE, &old)) { *lock = 0; VirtualProtect(lock, 1, old, &old); }
+    g_inv.invoke_void(vise::natives::MISC::SET_TIME_SCALE, v);
+    last_set = v;
+}
+
+void release_cam()
+{
+    vise::game::Camera c(g_inv);
+    if (cam || cam_end) c.render_script_cams(false, true, 300, true, false, 0);
+    for (int32_t* k : {&cam, &cam_end}) {
+        if (!*k) continue;
+        c.set_active(*k, false);
+        c.destroy_cam(*k, false);
+        *k = 0;
+    }
+}
+// Two cameras around the victim, both looking at them; the game blends from the first to the second every
+// frame (smooth, unlike moving one camera from a script tick): a slow arc round them and a gentle push in.
+void start_cam(const vise::NativeHandle& victim, const vise::Vec3& at, const vise::Vec3& from, float seconds)
+{
+    float dx = from.x - at.x, dy = from.y - at.y;
+    const float len = std::sqrt(dx * dx + dy * dy);
+    if (len < .1f) { dx = 1; dy = 0; } else { dx /= len; dy /= len; }
+    rng = rng * 1664525u + 1013904223u;
+    const float side = (rng >> 31) ? 1.f : -1.f;
+    // start between you and them, off to one side; end further round and a little closer
+    const float a0 = std::atan2(dy, dx) + side * .7f, a1 = a0 - side * .75f;
+    const float r0 = 3.0f, r1 = 2.3f;
+    const vise::Vec3 p0{at.x + std::cos(a0) * r0, at.y + std::sin(a0) * r0, at.z + .6f};
+    const vise::Vec3 p1{at.x + std::cos(a1) * r1, at.y + std::sin(a1) * r1, at.z + .35f};
+    vise::game::Camera c(g_inv);
+    const uint32_t kind = vise::game::joaat32("DEFAULT_SCRIPTED_CAMERA");
+    cam = c.create_camera_with_params(kind, p0, vise::Vec3{0, 0, 0}, 42.f, true, 2);
+    cam_end = c.create_camera_with_params(kind, p1, vise::Vec3{0, 0, 0}, 34.f, false, 2);
+    if (!cam || !cam_end) {
+        if (g_cfg.log) logf(VISE_LOG_WARN, "overkill: kill cam could not be created");
+        release_cam();
+        return;
+    }
+    const vise::Vec3 aim{0, 0, .15f};
+    g_inv.invoke_void(POINT_CAM_AT_ENTITY, cam, victim, aim, true);
+    g_inv.invoke_void(POINT_CAM_AT_ENTITY, cam_end, victim, aim, true);
+    c.render_script_cams(true, false, 0, true, false, 0);
+    g_inv.invoke_void(SET_CAM_ACTIVE_WITH_INTERP, cam_end, cam, int32_t(seconds * 1000.f), int32_t(1), int32_t(1));
+    cam_checked = false;
+}
+void move_cam()
+{
+    // The game moves the camera. Once, halfway through, log whether its blend is still running, to learn
+    // whether the blend runs in real time or slowed game time.
+    if (cam_end && !cam_checked && g_cfg.log && g_time - started >= hold * .5f) {
+        cam_checked = true;
+        logf(VISE_LOG_INFO, "overkill: kill cam halfway: blend running=%d",
+             g_inv.call<bool>(IS_CAM_INTERPOLATING, cam_end) ? 1 : 0);
+    }
+}
+
+// What kind of kill it was, or -1 when it does not count (someone else's kill, a fall...).
+int kill_kind(const vise::NativeHandle& victim, const vise::NativeHandle& player, const vise::Vec3& at, const vise::Vec3& you,
+              bool bleeding, bool head)
+{
+    const bool by_you = g_inv.call<bool>(HAS_DAMAGED_BY_ENTITY, victim, player, true, true);
+    const bool shot = by_you && g_time - last_shot < 1.0;
+    if (bleeding && !shot) return KillBleedOut; // bled out (a finishing shot counts as a shot)
+    const float dx = at.x - you.x, dy = at.y - you.y;
+    if (g_inv.call<bool>(vise::natives::ENTITY::HAS_ENTITY_BEEN_DAMAGED_BY_ANY_VEHICLE, victim) &&
+        g_inv.call<bool>(vise::natives::PED::IS_PED_IN_ANY_VEHICLE, player, false) && dx * dx + dy * dy < 20.f * 20.f)
+        return KillDriving;
+    if (!by_you) return -1;
+    if (vise::game::Fire(g_inv).is_explosion_in_sphere(vise::game::ExplosionTag::DontCare, at, g_cfg.explosion_radius))
+        return KillExplosion;
+    if (shot) return head ? KillHeadshot : KillGunshot;
+    return -1;
+}
+void on_kill(const vise::NativeHandle& victim, const vise::NativeHandle& player, bool bleeding, bool head)
+{
+    if (!g_cfg.kill_cam || active || g_time < next_allowed || !player.valid()) return;
+    float now = 0;
+    if (!read_scale(now) || now < .99f || now > 1.01f) return; // someone else has the game's speed
+    const auto a = g_inv.call<vise::Vec3>(vise::natives::ENTITY::GET_ENTITY_COORDS, victim, true);
+    const auto b = g_inv.call<vise::Vec3>(vise::natives::ENTITY::GET_ENTITY_COORDS, player, true);
+    const float dx = a.x - b.x, dy = a.y - b.y, dz = a.z - b.z;
+    if (dx * dx + dy * dy + dz * dz > 60.f * 60.f) return;
+    const int kind = kill_kind(victim, player, a, b, bleeding, head);
+    if (kind < 0 || !g_cfg.cam_on[kind]) return;
+    rng = rng * 1664525u + 1013904223u;
+    if (float((rng >> 8) & 0xFFFF) / 655.35f >= g_cfg.cam_chance[kind]) {
+        if (g_cfg.log) logf(VISE_LOG_INFO, "overkill: %s kill, kill cam not rolled (%.0f%%)", kKillNames[kind], g_cfg.cam_chance[kind]);
+        return;
+    }
+    active = true;
+    started = g_time;
+    hold = (std::max)(g_cfg.slowmo_seconds, g_cfg.cam_seconds[kind]);
+    set_scale(g_cfg.slowmo_speed);
+    start_cam(victim, a, b, hold);
+    if (g_cfg.log) logf(VISE_LOG_INFO, "overkill: %s kill, kill cam (%.2fx)%s", kKillNames[kind], g_cfg.slowmo_speed, cam ? "" : " without camera");
+}
+void end()
+{
+    release_cam();
+    active = false;
+    next_allowed = g_time + g_cfg.slowmo_cooldown;
+}
+void tick()
+{
+    const auto player = vise::game::Player::local(g_inv).ped_handle();
+    if (player.valid() && g_inv.call<bool>(vise::natives::PED::IS_PED_SHOOTING, player)) last_shot = g_time;
+    if (!active) return;
+    float now = 0;
+    if (!read_scale(now) || std::fabs(now - last_set) > .02f) { end(); return; } // someone else changed the speed: theirs now
+    move_cam();
+    const double t = g_time - started;
+    if (t < hold) {
+        set_scale(g_cfg.slowmo_speed);
+    } else if (t < hold + g_cfg.slowmo_recover) {
+        release_cam(); // ease back to your view while the speed comes back
+        const float k = float((t - hold) / g_cfg.slowmo_recover);
+        set_scale(g_cfg.slowmo_speed + (1.f - g_cfg.slowmo_speed) * k * k * (3.f - 2.f * k));
+    } else {
+        set_scale(1.f);
+        end();
+    }
+}
+void stop()
+{
+    release_cam();
+    if (active) set_scale(1.f);
+    active = false;
+}
+} // namespace slowmo
+
 // ------------------------------------------------------------------ aftermath: blood
 //
 // After a cut, follow the body until it lands, then pool blood on the floor around it.
@@ -381,21 +672,52 @@ bool drop_limp(const vise::NativeHandle& ped, int32_t ms)
     return g_inv.call<bool>(vise::natives::PED::_REQUEST_RAGDOLL_FOR_PED, ped, static_cast<void*>(req));
 }
 
-// Lost a leg: kept on the floor, health drained to zero, blood keeps pooling under them.
+// The game's own dying state. Argument shapes read from the 1.0.2.1 native handlers.
+// The ped does not die when injured, is held at an injury level, gets the game's bleed-out time and its
+// injured locomotion. What the game then reports (dying, writhing) is logged.
+constexpr uint64_t SET_PED_DIES_WHEN_INJURED = 0x3AF3ADE13DC2D490ull;   // (ped, bool)
+constexpr uint64_t SET_PED_MIN_INJURY_LEVEL = 0xD4284D0DB6C62766ull;    // (ped, int 0..6)
+constexpr uint64_t SET_PED_BLEEDOUT_TIME = 0xF7BC525D02CEA2CFull;       // (ped, float)
+constexpr uint64_t FAKE_SET_PED_LOCO_INJURED = 0xA7167B7E74C34F7Eull;   // (ped, bool, float)
+constexpr uint64_t IS_PED_DYING = 0x8056C6514B649B62ull;                // (ped) -> bool
+
+// Maimed or badly hurt: down in the dying state, health drained to zero, blood keeps pooling under them.
 struct Bleeder {
     vise::NativeHandle ped{};
-    double start = 0, next_pool = 0, next_drop = 0;
+    double start = 0, next_pool = 0, next_drop = 0, next_report = 0;
     int32_t from = 0;
+    int reports = 0;
 };
 std::vector<Bleeder> g_bleeders;
 
-void start_bleeding(const vise::NativeHandle& ped)
+struct BledOut { vise::NativeHandle ped{}; double until = 0; };
+BledOut g_bled[16]{};
+int g_bled_next = 0;
+bool is_bleeding(const vise::NativeHandle& ped)
+{
+    for (auto& b : g_bleeders) if (b.ped.lo == ped.lo && b.ped.hi == ped.hi) return true;
+    for (auto& b : g_bled) if (b.until > g_time && b.ped.lo == ped.lo && b.ped.hi == ped.hi) return true;
+    return false;
+}
+
+void enter_dying(const vise::NativeHandle& ped)
+{
+    g_inv.invoke_void(SET_PED_DIES_WHEN_INJURED, ped, false);
+    g_inv.invoke_void(SET_PED_MIN_INJURY_LEVEL, ped, int32_t(g_cfg.dying_level));
+    g_inv.invoke_void(SET_PED_BLEEDOUT_TIME, ped, g_cfg.bleed_seconds);
+    g_inv.invoke_void(FAKE_SET_PED_LOCO_INJURED, ped, true, 1.0f);
+}
+
+void start_bleeding(const vise::NativeHandle& ped, const char* why)
 {
     for (auto& b : g_bleeders) if (b.ped.lo == ped.lo && b.ped.hi == ped.hi) return;
     if (g_bleeders.size() >= 32) { kill_now(ped); return; }
     const int32_t hp = g_inv.call<int32_t>(vise::natives::ENTITY::GET_ENTITY_HEALTH, ped);
-    g_bleeders.push_back({ped, g_time, g_time + 1.5, g_time, (std::max)(hp, int32_t(2))});
-    if (g_cfg.log) logf(VISE_LOG_INFO, "overkill: lost a leg, bleeding out over %.0fs", g_cfg.bleed_seconds);
+    if (g_cfg.dying) enter_dying(ped);
+    else drop_limp(ped, 8000);
+    g_bleeders.push_back({ped, g_time, g_time + 1.5, g_time + 1.0, g_time + 1.0, (std::max)(hp, int32_t(2)), 0});
+    if (g_cfg.log) logf(VISE_LOG_INFO, "overkill: %s, %s over %.0fs", why,
+                        g_cfg.dying ? "dying state (crawl and bleed out)" : "down and bleeding out", g_cfg.bleed_seconds);
 }
 
 void bleed_tick()
@@ -411,8 +733,20 @@ void bleed_tick()
                 if (g_cfg.log) logf(VISE_LOG_INFO, "overkill: bled out");
                 done = true;
             } else {
-                // stay down: ask again whenever they are not ragdolled (trying to get up)
-                if (g_time >= b.next_drop && !g_inv.call<bool>(vise::natives::PED::IS_PED_RAGDOLL, b.ped)) {
+                if (g_cfg.dying) {
+                    // keep the game's dying state asked for; report what the game makes of it
+                    if (g_time >= b.next_drop) { enter_dying(b.ped); b.next_drop = g_time + 1.0; }
+                    if (g_cfg.log && b.reports < 4 && g_time >= b.next_report) {
+                        ++b.reports;
+                        b.next_report = g_time + 2.0;
+                        // (not IS_PED_IN_WRITHE: in 1.0.2.1 it faults inside the game's native lock and hangs the game)
+                        logf(VISE_LOG_INFO, "overkill: dying ped after %.1fs: dying=%d ragdoll=%d health=%d",
+                             g_time - b.start, g_inv.call<bool>(IS_PED_DYING, b.ped) ? 1 : 0,
+                             g_inv.call<bool>(vise::natives::PED::IS_PED_RAGDOLL, b.ped) ? 1 : 0,
+                             g_inv.call<int32_t>(vise::natives::ENTITY::GET_ENTITY_HEALTH, b.ped));
+                    }
+                } else if (g_time >= b.next_drop && !g_inv.call<bool>(vise::natives::PED::IS_PED_RAGDOLL, b.ped)) {
+                    // stay down: ask again whenever they are not ragdolled (trying to get up)
                     drop_limp(b.ped, 8000);
                     b.next_drop = g_time + .5;
                 }
@@ -429,7 +763,11 @@ void bleed_tick()
                 }
             }
         }
-        if (done) { g_bleeders[i] = g_bleeders.back(); g_bleeders.pop_back(); }
+        if (done) {
+            g_bled[g_bled_next++ % 16] = {b.ped, g_time + 5.0};
+            g_bleeders[i] = g_bleeders.back();
+            g_bleeders.pop_back();
+        }
         else ++i;
     }
 }
@@ -439,10 +777,8 @@ void queue_aftermath(const vise::NativeHandle& ped, uint64_t limbs, bool whole, 
     int parts = 0;
     for (uint64_t m = limbs; m; m &= m - 1) ++parts;
     const bool kill = alive && g_cfg.fatal_cuts && (whole || (limbs & kHeadMask));
-    if (alive && g_cfg.fatal_cuts && !kill && (limbs & kLegMask)) {
-        drop_limp(ped, 8000);
-        start_bleeding(ped);
-    }
+    if (alive && g_cfg.fatal_cuts && !kill && limbs)
+        start_bleeding(ped, (limbs & kLegMask) ? "lost a leg" : "lost an arm");
     if (g_falls.size() < 64) g_falls.push_back({ped, g_time, whole, parts, false, kill});
     else if (kill) kill_now(ped);
 }
@@ -528,6 +864,11 @@ void scan()
 
         const int32_t now = g_inv.call<int32_t>(vise::natives::ENTITY::GET_ENTITY_HEALTH, h);
         const int32_t drop = t.health - now;
+        if (t.health > 0 && now <= 0) {
+            uint32_t kb = 0;
+            const BonePart* kp = hit_part(h, kb);
+            slowmo::on_kill(h, player, is_bleeding(h), (t.cut & 1) || (kp && kp->limb == 0));
+        }
         t.health = now;
         if (t.max_health <= 0) t.max_health = (std::max)(now, 1);
 
@@ -541,14 +882,10 @@ void scan()
             cause = 1;
         else if (g_cfg.vehicles && g_inv.call<bool>(vise::natives::ENTITY::HAS_ENTITY_BEEN_DAMAGED_BY_ANY_VEHICLE, h))
             cause = 2;
-        else if (g_cfg.gunshots)
-            cause = 3;
+        else
+            cause = 3; // gunshots and the rest: cut only if Gunshots is on (the game's own bullet gore handles them)
         g_inv.invoke_void(vise::natives::ENTITY::CLEAR_ENTITY_LAST_DAMAGE_ENTITY, h);
 
-        if (!cause) {
-            if (g_cfg.log) logf(VISE_LOG_INFO, "overkill: big hit ignored (lost %d of %d, no explosion or vehicle)", drop, t.max_health);
-            continue;
-        }
 
         // What comes off:
         //  - an explosion right on top of the body: everything
@@ -561,17 +898,15 @@ void scan()
         const char* what = "nothing";
         const bool direct_blast = cause == 1 &&
             vise::game::Fire(g_inv).is_explosion_in_sphere(vise::game::ExplosionTag::DontCare, at, g_cfg.burst_radius);
-        const bool crushing = cause != 3 && drop >= g_cfg.torso_burst_share * t.max_health;
-        if (!g_cfg.only_hit_limb || direct_blast) {
+        // Always the piece that was hit (hand, forearm, foot, calf...), like the game's own bullet gore;
+        // only an explosion right on the body takes it all.
+        const bool may_cut = cause != 3 || g_cfg.gunshots;
+        if (may_cut && direct_blast) {
             limbs = game::burst_mask;
-            what = direct_blast && g_cfg.only_hit_limb ? "whole body (direct blast)" : "whole body";
-        } else if (part && part->limb >= 0) {
-            const int limb = g_cfg.precise_cuts ? part->limb : whole_limb(part->limb);
-            limbs = 1ull << limb;
-            what = g_cfg.precise_cuts ? part->name : limb_name(limb);
-        } else if (crushing) {
-            limbs = game::burst_mask;
-            what = "whole body (torso)";
+            what = "whole body (direct blast)";
+        } else if (may_cut && part && part->limb >= 0) {
+            limbs = 1ull << part->limb;
+            what = part->name;
         }
         const bool whole = limbs == game::burst_mask;
         limbs &= ~t.cut; // what is already gone cannot come off again
@@ -580,6 +915,8 @@ void scan()
                 logf(VISE_LOG_INFO, "overkill: %s took %d of %d health on the %s (bone 0x%08X) -> %s",
                      cause_name(cause), drop, t.max_health,
                      part ? part->name : "unknown part", raw_bone, what[0] == 'n' ? "left intact" : "already gone");
+            // badly hurt but nothing (more) to cut: down into the dying state
+            if (now > 0 && g_cfg.fatal_cuts && g_cfg.dying) start_bleeding(h, "badly hurt");
             continue;
         }
 
@@ -621,15 +958,35 @@ void read_config()
     g_cfg.vehicles = read_bool("Vehicles", true);
     g_cfg.gunshots = read_bool("Gunshots", true);
     g_cfg.share = read_float("HealthShare", .5f, .05f, 1.f);
-    g_cfg.precise_cuts = read_bool("PreciseCuts", false);
     g_cfg.explosion_radius = read_float("ExplosionRadius", 8.f, 1.f, 50.f);
-    g_cfg.only_hit_limb = read_bool("OnlyHitLimb", true);
     g_cfg.burst_radius = read_float("DirectBlastRadius", 3.f, 0.f, 50.f);
-    g_cfg.torso_burst_share = read_float("TorsoBurstShare", .9f, .05f, 1.01f);
     g_cfg.fatal_cuts = read_bool("FatalCuts", true);
     g_cfg.bleed_seconds = read_float("BleedOutSeconds", 15.f, 2.f, 120.f);
     g_cfg.blood_pools = read_bool("BloodPools", true);
     g_cfg.blood_amount = int(read_float("BloodAmount", 6.f, 1.f, 20.f));
+    g_cfg.dying = read_bool("DyingState", true);
+    g_cfg.dying_level = int(read_float("DyingInjuryLevel", 5.f, 0.f, 6.f));
+    g_cfg.slowmo_speed = read_float("KillSlowMoSpeed", .15f, .05f, .9f);
+    g_cfg.slowmo_seconds = read_float("KillSlowMoSeconds", .65f, .1f, 3.f);
+    g_cfg.slowmo_recover = read_float("KillSlowMoRecover", .25f, .05f, 2.f);
+    g_cfg.slowmo_cooldown = read_float("KillSlowMoCooldown", 2.f, 0.f, 30.f);
+    g_cfg.kill_cam = read_bool("KillCam", true);
+    g_cfg.killcam_seconds = read_float("KillCamSeconds", 1.5f, .3f, 6.f);
+    {
+        const Config d{};
+        for (int k = 0; k < 5; ++k) {
+            char key[48];
+            std::snprintf(key, sizeof key, "KillCam%s", kKillKinds[k]);
+            g_cfg.cam_on[k] = read_bool(key, d.cam_on[k]);
+            std::snprintf(key, sizeof key, "KillCam%sChance", kKillKinds[k]);
+            g_cfg.cam_chance[k] = read_float(key, d.cam_chance[k], 0.f, 100.f);
+            std::snprintf(key, sizeof key, "KillCam%sSeconds", kKillKinds[k]);
+            g_cfg.cam_seconds[k] = read_float(key, g_cfg.killcam_seconds, .3f, 6.f);
+        }
+    }
+    g_cfg.full_limbs = read_bool("FullLimbs", true);
+    g_cfg.post_mortem = read_bool("PostMortem", true);
+    g_cfg.bullet_chance = read_float("GunshotChance", 75.f, 0.f, 100.f);
     g_cfg.log = read_bool("Logging", false);
 }
 void save_config()
@@ -641,15 +998,32 @@ void save_config()
     w("Vehicles", g_cfg.vehicles ? "true" : "false");
     w("Gunshots", g_cfg.gunshots ? "true" : "false");
     f("HealthShare", g_cfg.share);
-    w("PreciseCuts", g_cfg.precise_cuts ? "true" : "false");
     f("ExplosionRadius", g_cfg.explosion_radius);
-    w("OnlyHitLimb", g_cfg.only_hit_limb ? "true" : "false");
     f("DirectBlastRadius", g_cfg.burst_radius);
-    f("TorsoBurstShare", g_cfg.torso_burst_share);
     w("FatalCuts", g_cfg.fatal_cuts ? "true" : "false");
     f("BleedOutSeconds", g_cfg.bleed_seconds);
     w("BloodPools", g_cfg.blood_pools ? "true" : "false");
     { char b[16]; std::snprintf(b, sizeof b, "%d", g_cfg.blood_amount); w("BloodAmount", b); }
+    w("DyingState", g_cfg.dying ? "true" : "false");
+    { char b[16]; std::snprintf(b, sizeof b, "%d", g_cfg.dying_level); w("DyingInjuryLevel", b); }
+    f("KillSlowMoSpeed", g_cfg.slowmo_speed);
+    f("KillSlowMoSeconds", g_cfg.slowmo_seconds);
+    f("KillSlowMoRecover", g_cfg.slowmo_recover);
+    f("KillSlowMoCooldown", g_cfg.slowmo_cooldown);
+    w("KillCam", g_cfg.kill_cam ? "true" : "false");
+    f("KillCamSeconds", g_cfg.killcam_seconds);
+    for (int k = 0; k < 5; ++k) {
+        char key[48];
+        std::snprintf(key, sizeof key, "KillCam%s", kKillKinds[k]);
+        w(key, g_cfg.cam_on[k] ? "true" : "false");
+        std::snprintf(key, sizeof key, "KillCam%sChance", kKillKinds[k]);
+        f(key, g_cfg.cam_chance[k]);
+        std::snprintf(key, sizeof key, "KillCam%sSeconds", kKillKinds[k]);
+        f(key, g_cfg.cam_seconds[k]);
+    }
+    w("FullLimbs", g_cfg.full_limbs ? "true" : "false");
+    w("PostMortem", g_cfg.post_mortem ? "true" : "false");
+    f("GunshotChance", g_cfg.bullet_chance);
     w("Logging", g_cfg.log ? "true" : "false");
 }
 
@@ -667,7 +1041,13 @@ struct MenuApi { // vise-menu public extension ABI v1
 };
 
 namespace menu {
-enum Row { Enabled, OnlyLimb, Explosions, Vehicles, AnyHit, Share, Fatal, Blood, Logging, Count };
+enum Row { Enabled, Explosions, Vehicles, AnyHit, Share, Fatal, Dying, KillCam,
+           CamFirst, CamLast = CamFirst + 3 * 5 - 1, Blood, Logging, Count };
+// kill cam rows come in pairs (toggle, chance), in KillKind order
+// kill cam rows come in threes (on, chance, length), in KillKind order
+inline int cam_kind(int row) { return row >= CamFirst && row <= CamLast ? (row - CamFirst) / 3 : -1; }
+inline bool cam_chance_row(int row) { return cam_kind(row) >= 0 && (row - CamFirst) % 3 == 1; }
+inline bool cam_length_row(int row) { return cam_kind(row) >= 0 && (row - CamFirst) % 3 == 2; }
 constexpr const char* page_id = "overkill_settings";
 const MenuApi* api = nullptr;
 uint64_t page = 0;
@@ -687,13 +1067,15 @@ const MenuApi* resolve()
 }
 bool* flag(int row)
 {
+    if (const int k = cam_kind(row); k >= 0) return (cam_chance_row(row) || cam_length_row(row)) ? nullptr : &g_cfg.cam_on[k];
     switch (row) {
     case Enabled: return &g_cfg.enabled;
-    case OnlyLimb: return &g_cfg.only_hit_limb;
     case Explosions: return &g_cfg.explosions;
     case Vehicles: return &g_cfg.vehicles;
     case AnyHit: return &g_cfg.gunshots;
     case Fatal: return &g_cfg.fatal_cuts;
+    case Dying: return &g_cfg.dying;
+    case KillCam: return &g_cfg.kill_cam;
     case Blood: return &g_cfg.blood_pools;
     case Logging: return &g_cfg.log;
     default: return nullptr;
@@ -708,21 +1090,51 @@ void VISE_CALL on_action(void* user) { on_toggle(user, -1); }
 
 std::array<std::string, Count> labels()
 {
-    char share[64];
-    std::snprintf(share, sizeof share, "Damage needed: %.0f%% of health in one hit (cycle)", g_cfg.share * 100);
-    return {"Overkill dismemberment", "Only the hit limb comes off", "Explosions tear bodies apart", "Hard vehicle hits tear bodies apart",
-            "Gunshots and other big hits count", share, "Headshots kill, lost legs bleed out", "Blood pools where they land", "Log each burst to vise.log"};
+    std::array<std::string, Count> l;
+    char b[96];
+    std::snprintf(b, sizeof b, "Damage needed: %.0f%% of health in one hit (cycle)", g_cfg.share * 100);
+    l[Enabled] = "Overkill dismemberment";
+    l[Explosions] = "Explosions tear bodies apart";
+    l[Vehicles] = "Hard vehicle hits take off what they hit";
+    l[AnyHit] = "Gunshots and other big hits count";
+    l[Share] = b;
+    l[Fatal] = "Lost heads kill, lost limbs bleed out";
+    l[Dying] = "Maimed peds crawl and die slowly";
+    l[KillCam] = "Kill cam (slow motion and camera)";
+    static const char* what[5] = {"Driving kills", "Headshots", "Other gunshot kills", "Explosion kills", "Bleed-outs"};
+    for (int k = 0; k < 5; ++k) {
+        l[CamFirst + 3 * k] = std::string("   Kill cam on ") + what[k];
+        std::snprintf(b, sizeof b, "   %s chance: %.0f%% (press to change)", what[k], g_cfg.cam_chance[k]);
+        l[CamFirst + 3 * k + 1] = b;
+        std::snprintf(b, sizeof b, "   %s length: %.2g seconds (press to change)", what[k], g_cfg.cam_seconds[k]);
+        l[CamFirst + 3 * k + 2] = b;
+    }
+    l[Blood] = "Blood pools where they land";
+    l[Logging] = "Log each burst to vise.log";
+    return l;
 }
 const char* describe(int row)
 {
+    if (const int k = cam_kind(row); k >= 0) {
+        static const char* on[5] = {
+            "Kill cam for people you kill with a vehicle you are driving.",
+            "Kill cam for your headshot kills.",
+            "Kill cam for your other gunshot kills (not the head).",
+            "Kill cam for people your explosions kill.",
+            "Kill cam when a maimed ped finally bleeds out near you."};
+        if (cam_length_row(row))
+            return "How long the kill cam stays on the victim for this kind of kill, before easing back to your view. Each press steps through 0.75, 1, 1.5, 2, 3, 4 and 5 seconds.";
+        return cam_chance_row(row) ? "How likely the kill cam is for this kind of kill. Each press steps through 0, 10, 25, 50, 75, 90 and 100%." : on[k];
+    }
     switch (row) {
     case Enabled: return "Peds hit hard enough lose body parts through the game's own dismemberment system.";
-    case OnlyLimb: return "On: only the part that was hit comes off (a headshot takes the head). Direct explosions and crushing torso hits still tear the whole body apart. Off: every burst removes head, arms and legs.";
     case Explosions: return "Tank shells, rockets, grenades and other explosions that deal enough damage in one hit.";
-    case Vehicles: return "Being run over or rammed hard enough by any vehicle.";
+    case Vehicles: return "Being run over or rammed hard enough by any vehicle takes off the piece that was hit: hand, forearm, foot, leg or head.";
     case AnyHit: return "Gunshots, melee and any other cause, when one hit removes enough health. Only the part that was hit comes off.";
     case Share: return "How much of a ped's max health one hit must remove before anything comes off. Lower means more cuts.";
-    case Fatal: return "On: losing the head or bursting kills at once. Losing a leg drops the ped to the floor to bleed out (BleedOutSeconds in overkill.ini). Losing an arm is survivable.";
+    case Fatal: return "On: losing the head or bursting kills at once. Losing an arm or a leg puts the ped down to bleed out (BleedOutSeconds in overkill.ini).";
+    case Dying: return "On: maimed and badly hurt peds go into the game's own injured state (crawling, writhing) while they bleed out. Off: they lie limp.";
+    case KillCam: return "Your kills slow the game and cut to a camera sweeping round the victim as they die, then back to your view. Off: no slowdown and no camera. Choose below which kills set it off and how often. Only while nothing else (Quicksilver) changes game speed.";
     case Blood: return "Bodies that burst or lose a limb leave pools of blood on the floor where they land. Whole-body bursts leave the most (BloodAmount in overkill.ini).";
     default: return "Writes one line per burst (and per ignored big hit) to vise.log for tuning.";
     }
@@ -758,6 +1170,20 @@ void tick()
     { std::lock_guard l(mutex); todo.swap(pending); }
     for (auto [row, value] : todo) {
         if (bool* f = flag(row)) *f = value != 0;
+        else if (cam_chance_row(row)) {
+            constexpr float steps[] = {0.f, 10.f, 25.f, 50.f, 75.f, 90.f, 100.f};
+            float& c = g_cfg.cam_chance[cam_kind(row)];
+            float next = steps[0];
+            for (float st : steps) if (st > c + .01f) { next = st; break; }
+            c = next;
+        }
+        else if (cam_length_row(row)) {
+            constexpr float steps[] = {.75f, 1.f, 1.5f, 2.f, 3.f, 4.f, 5.f};
+            float& len = g_cfg.cam_seconds[cam_kind(row)];
+            float next = steps[0];
+            for (float st : steps) if (st > len + .01f) { next = st; break; }
+            len = next;
+        }
         else if (row == Share) {
             constexpr float steps[] = {.25f, .35f, .5f, .65f, .8f, .95f};
             float next = steps[0];
@@ -829,8 +1255,8 @@ inline bool start(const vise_host_api_v1* host, uintptr_t image_base, const char
     }
     if (!bundled) SetEnvironmentVariableW(kStandaloneMarker, L"1");
     g_started = true;
-    logf(VISE_LOG_INFO, "%s %s: dismemberment signatures verified; explosions=%d vehicles=%d gunshots=%d share=%.2f only_hit_limb=%d",
-         who, kVersion, g_cfg.explosions, g_cfg.vehicles, g_cfg.gunshots, g_cfg.share, g_cfg.only_hit_limb);
+    logf(VISE_LOG_INFO, "%s %s: dismemberment signatures verified; explosions=%d vehicles=%d gunshots=%d share=%.2f kill_cam=%d dying=%d",
+         who, kVersion, g_cfg.explosions, g_cfg.vehicles, g_cfg.gunshots, g_cfg.share, g_cfg.kill_cam, g_cfg.dying);
     return true;
 }
 
@@ -848,9 +1274,26 @@ inline void tick(double dt)
                                       : "overkill (bundled): standalone overkill.asi is gone; the bundled copy takes over");
         }
     }
+    {
+        // The game's own gore switches follow Enabled (and stand down with the bundled copy).
+        static bool on = false;
+        static float chance = -1.f;
+        const bool want = !g_deferring && g_cfg.enabled && game::available;
+        if (want && (!on || chance != g_cfg.bullet_chance)) {
+            if (on) native_gore::disable();
+            native_gore::enable(g_cfg.full_limbs, g_cfg.post_mortem, g_cfg.bullet_chance);
+            chance = g_cfg.bullet_chance;
+            on = true;
+        } else if (!want && on) {
+            native_gore::disable();
+            on = false;
+            chance = -1.f;
+        }
+    }
     if (g_deferring) return;
     menu::tick();
-    if (!g_cfg.enabled || !game::available) return;
+    if (!g_cfg.enabled || !game::available) { slowmo::stop(); return; }
+    slowmo::tick();
     aftermath_tick();
     bleed_tick();
     scan();
@@ -858,6 +1301,8 @@ inline void tick(double dt)
 
 inline void stop()
 {
+    native_gore::disable();
+    slowmo::stop();
     drop_menu();
     g_falls.clear();
     g_bleeders.clear();

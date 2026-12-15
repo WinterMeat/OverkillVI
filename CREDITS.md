@@ -12,3 +12,7 @@ Overkill VI is written and maintained by WinterMeat. It is distributed under
 GTA VI and its assets belong to their respective owners. This repository contains
 only the mod's source, SDK headers, build script and documentation. It does not
 distribute game executables or any extracted game data.
+
+## Native gore switches
+
+The three switches Overkill turns on in the game's own dismemberment code (gunshot dismemberment chance, full limbs from gunshots, cuts long after death) were found by **Ridz** in **GoreVI**. Overkill writes them anew against the game's code; no GoreVI code is used.

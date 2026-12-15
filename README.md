@@ -1,17 +1,31 @@
 # Overkill VI
 
 A [VISE](https://github.com/letilav0/VISE) plugin for **GTA VI 1.0.2.1** that makes
-heavy damage tear people apart. A direct hit from a tank shell, rocket or grenade
-blows them to pieces. A big hit on an arm, leg or head (a gunshot, a car, a blast)
-takes off just that limb. A headshot that takes the head kills on the spot, someone
-who loses a leg drops and bleeds out on the floor, and blood pools where the bodies land.
+heavy damage tear people apart, piece by piece. A bullet, a car or a blast takes off
+the exact piece it hits: a hand, a forearm, an upper arm, a foot, a calf, a thigh or
+the head. A direct hit from a tank shell, rocket or grenade blows the whole body apart.
+People who lose a limb go down conscious, crawling and writhing, and bleed out. Your
+best kills get a slow-motion kill cam.
 
-It uses the game's own dismemberment, ragdoll and blood-pool systems, so everything
-you see is the game's native effect. It adds no models, textures or sounds.
+It uses the game's own dismemberment, injury, ragdoll, camera and blood-pool systems,
+so everything you see is the game's native effect. It adds no models, textures or sounds.
 
 Overkill is also bundled into
 [Quicksilver World Controls](https://github.com/WinterMeat/QuickSilverVI-TheBoys)
 0.3.0 and later. Install either one: see [Overkill and Quicksilver](#overkill-and-quicksilver).
+
+## What's new in 0.4.0
+
+- **The finer gore everywhere.** Gunshots, vehicles and explosions all cut the exact
+  piece that was hit (hand, forearm, upper arm, foot, calf, thigh, head), not the whole
+  limb. Gunshots go through the game's own bullet dismemberment, with three switches
+  turned on in it: a fixed dismemberment chance, full pieces instead of partial ones,
+  and cuts on bodies that have been dead a while.
+- **A dying state.** Someone who loses an arm or a leg, or survives a big hit, goes into
+  the game's own injured state: down, conscious, crawling and writhing, bleeding out.
+- **A kill cam.** Your kills can slow the game and cut to a camera sweeping round the
+  victim as they die. Each kind of kill (driving, headshot, other gunshot, explosion,
+  bleed-out) has its own switch, chance and length.
 
 ## How it works
 
@@ -31,35 +45,58 @@ comes off:
 | --- | --- |
 | An explosion within 3 m of the body (a direct hit) | Head, both arms and both legs |
 | A hit on the head | The head |
-| A hit anywhere on an arm or leg | That whole arm or leg |
-| An explosion or vehicle hit to the torso that takes 90% of max health | Head, both arms and both legs |
-| Any other hit to the torso, including gunshots | Nothing |
-| Anything else | Nothing |
+| A hit on a hand, forearm, upper arm, foot, calf or thigh | That piece (and everything beyond it) |
+| A hit on the torso | Nothing; a big enough hit puts them into the dying state |
 
-Hits on fingers, toes or the face count as the nearest limb. A ped can lose more
-than one limb over several hits (an arm, then a leg); nothing comes off twice. The
+Hits on fingers, toes or the face count as the nearest piece. A ped can lose more
+than one piece over several hits (a hand, then a leg); nothing comes off twice. The
 player is never affected.
+
+On top of that, gunshots also go through the game's own bullet dismemberment, which
+Overkill switches on fully: every hit that the game's roll lets through (75% by default)
+takes the piece it hit, even on bodies that have been dead for a while.
 
 ### What happens next
 
 | Lost | Result |
 | --- | --- |
 | The head, or the whole body | Dead at once. No more headless runners. |
-| A leg | Drops to the floor and stays down, bleeding out over 15 seconds, with blood spreading underneath. |
-| An arm | Survivable. |
+| An arm or a leg, or badly hurt | Down in the game's injured state: conscious, crawling and writhing, bleeding out over 15 seconds, with blood spreading underneath. |
 
 Wherever a body lands after a cut, the game's blood pools spread on the floor around
-it: the most for a whole-body burst, less for a single limb.
+it: the most for a whole-body burst, less for a single piece.
+
+### Kill cam
+
+When you kill someone within 60 m, by driving into them, shooting them or blowing them
+up, Overkill can slow the game to 0.15x and cut to a camera that sweeps round the victim
+and pushes in as they die, then eases back to your view as normal speed returns. Each
+kind of kill has its own switch, chance and length:
+
+| Kill | Default | Chance | Length |
+| --- | --- | --- | --- |
+| Driving (you ran them down) | on | 85% | 1.5 s |
+| Headshot | on | 100% | 1.5 s |
+| Other gunshot | on | 60% | 1.5 s |
+| Explosion | on | 85% | 1.5 s |
+| Bleed-out (a maimed ped dying near you) | off | 50% | 1.5 s |
+
+The kill cam only starts while the game is running at normal speed, and it stops at once
+if anything else changes the game's speed, so it never fights Quicksilver's slow world
+or time stop. Deaths you did not cause never start it. GTA VI has its own "Cinematic
+Kill Shot" camera (in the game's settings); lower its frequency if you get both.
 
 ## Requirements
 
 - GTA VI **1.0.2.1**, running under VODKA or larp with **VISE** installed.
 - Overkill checks the game code it calls at startup. On any other build it turns
   itself off and logs why, instead of risking a crash.
+- Don't run it together with GoreVI: both switch on the same parts of the game's
+  bullet dismemberment.
 
 ## Install
 
-1. Download `OverkillVI-0.3.2.zip` from
+1. Download `OverkillVI-0.4.0.zip` from
    [Releases](https://github.com/WinterMeat/OverkillVI/releases/latest).
 2. Copy `overkill.asi`, and optionally `overkill.ini`, into your VISE `plugins`
    folder (for VODKA: `%LOCALAPPDATA%\VODKA\plugins`). When updating, keep your
@@ -70,7 +107,7 @@ it: the most for a whole-body burst, less for a single limb.
 `vise.log` should contain:
 
 ```text
-[INFO] overkill 0.3.2: dismemberment signatures verified; explosions=1 vehicles=1 gunshots=1 share=0.50 only_hit_limb=1
+[INFO] overkill 0.4.0: dismemberment signatures verified; explosions=1 vehicles=1 gunshots=1 share=0.50 kill_cam=1 dying=1
 [INFO] loaded plugin 'overkill.asi'
 ```
 
@@ -80,7 +117,7 @@ There are two ways to get Overkill:
 
 - **Overkill on its own:** this plugin, `overkill.asi`.
 - **Quicksilver with Overkill bundled:** Quicksilver World Controls 0.3.0 and later
-  contain the same Overkill code. Nothing else to install.
+  contain the same Overkill code (0.4.0 contains this version). Nothing else to install.
 
 Both use the same `plugins\overkill.ini` and the same **Overkill** menu page, so your
 settings carry over either way. If both are installed, the standalone `overkill.asi`
@@ -91,36 +128,54 @@ blood). `vise.log` then shows:
 [INFO] overkill (bundled): standalone overkill.asi is loaded; the bundled copy stands down
 ```
 
+Keep the two at the same version: an older standalone `overkill.asi` takes over from
+a newer bundled copy.
+
 ## Settings
 
 Open the VISE menu (F4 or Insert) and go to **Extensions & Custom Menus > Overkill**.
-Changes apply immediately and are saved to `plugins\overkill.ini`:
+Changes apply immediately and are saved to `plugins\overkill.ini`. Rows marked
+"(press)" step through their values each time you press them.
 
 | Setting | INI key | Default | What it does |
 | --- | --- | --- | --- |
 | Overkill dismemberment | `Enabled` | `true` | Master switch. |
-| Only the hit limb comes off | `OnlyHitLimb` | `true` | Off: every cut removes head, arms and legs, as in 0.1.0. |
 | Explosions tear bodies apart | `Explosions` | `true` | Explosion kills and heavy explosion hits. |
-| Hard vehicle hits tear bodies apart | `Vehicles` | `true` | Being run over or rammed hard. |
+| Hard vehicle hits take off what they hit | `Vehicles` | `true` | Being run over or rammed hard. |
 | Gunshots and other big hits count | `Gunshots` | `true` | Gunshots, melee and any other cause, using the same damage threshold. |
-| Damage needed | `HealthShare` | `0.50` | Share of max health one hit must remove before anything comes off. Lower values mean more cuts. |
-| Headshots kill, lost legs bleed out | `FatalCuts` | `true` | Off: peds keep whatever health the hit left them, as before 0.3. |
-| (INI only) | `BleedOutSeconds` | `15` | How long someone who lost a leg takes to bleed out (2 to 120). |
+| Damage needed (press) | `HealthShare` | `0.50` | Share of max health one hit must remove before anything comes off. Lower values mean more cuts. |
+| Lost heads kill, lost limbs bleed out | `FatalCuts` | `true` | Off: peds keep whatever health the hit left them. |
+| (INI only) | `BleedOutSeconds` | `15` | How long a maimed ped takes to bleed out (2 to 120). |
+| Maimed peds crawl and die slowly | `DyingState` | `true` | Off: maimed peds lie limp while they bleed out. |
+| (INI only) | `DyingInjuryLevel` | `5` | The game's injury level held while dying (0 to 6). |
+| Kill cam (slow motion and camera) | `KillCam` | `true` | Master switch for the kill cam: off means no slowdown and no camera. |
+| Kill cam on driving kills / headshots / other gunshot kills / explosion kills / bleed-outs | `KillCamDriving`, `KillCamHeadshot`, `KillCamGunshot`, `KillCamExplosion`, `KillCamBleedOut` | see [Kill cam](#kill-cam) | Which kills set it off. |
+| ... chance (press) | `KillCam<Kind>Chance` | see [Kill cam](#kill-cam) | How likely it is for that kind of kill: 0, 10, 25, 50, 75, 90 or 100%. |
+| ... length (press) | `KillCam<Kind>Seconds` | `1.5` | How long it stays on the victim: 0.75, 1, 1.5, 2, 3, 4 or 5 seconds (INI: 0.3 to 6). |
+| (INI only) | `KillSlowMoSpeed` | `0.15` | Game speed during the kill cam (0.05 to 0.9). |
+| (INI only) | `KillSlowMoSeconds` | `0.65` | Shortest slow-motion hold, in seconds. |
+| (INI only) | `KillSlowMoRecover` | `0.25` | Seconds to ease back to normal speed. |
+| (INI only) | `KillSlowMoCooldown` | `2` | Seconds before the next kill cam can start. |
 | Blood pools where they land | `BloodPools` | `true` | Blood on the floor where cut bodies land, and under those bleeding out. |
-| (INI only) | `BloodAmount` | `6` | Pools for a whole-body burst (1 to 20); a single limb leaves fewer. |
-| (INI only) | `PreciseCuts` | `false` | Experimental: cut at the hand, forearm, calf or foot that was hit, not the whole limb. The game may not show these cuts. |
+| (INI only) | `BloodAmount` | `6` | Pools for a whole-body burst (1 to 20); a single piece leaves fewer. |
+| (INI only) | `FullLimbs` | `true` | Bullets take the whole piece they hit, not a partial cut. |
+| (INI only) | `PostMortem` | `true` | Bullets can still cut bodies that have been dead a while. |
+| (INI only) | `GunshotChance` | `75` | Chance (0 to 100) that a bullet hit dismembers. 0 keeps the game's own roll. |
 | (INI only) | `ExplosionRadius` | `8.0` | How close an explosion must be to count, in metres. |
 | (INI only) | `DirectBlastRadius` | `3.0` | An explosion this close (in metres) tears the whole body apart. |
-| (INI only) | `TorsoBurstShare` | `0.90` | Share of max health an explosion or vehicle hit to the torso must remove to tear the whole body apart. |
-| Log each burst | `Logging` | `false` | Writes one line per burst (with the part hit), per ignored big hit, per landing and per bleed-out to `vise.log`. |
+| Log each burst | `Logging` | `false` | Writes one line per cut, per kill cam, per landing and per bleed-out to `vise.log`. |
+
+`OnlyHitLimb`, `PreciseCuts` and `TorsoBurstShare` from older versions are no longer
+used: cuts always take the piece that was hit.
 
 With logging on, it looks like:
 
 ```text
 [INFO] overkill: gunshot/hit took 150 of 150 health (bone 0x34C53E77) -> head: accepted
-[INFO] overkill: vehicle took 100 of 150 health (bone 0x3314F242) -> left leg: accepted
-[INFO] overkill: lost a leg, bleeding out over 15s
-[INFO] overkill: body landed 1.29s after the cut (limb, 1 part(s), height 0.34) -> blood=1
+[INFO] overkill: headshot kill, kill cam (0.15x)
+[INFO] overkill: vehicle took 100 of 150 health (bone 0x3314F242) -> left calf: accepted
+[INFO] overkill: lost a leg, dying state (crawl and bleed out) over 15s
+[INFO] overkill: body landed 0.43s after the cut (limb, 1 part(s), height 0.10) -> blood=1
 [INFO] overkill: bled out
 ```
 
@@ -137,7 +192,8 @@ See [CREDITS.md](CREDITS.md). In short: the dismemberment request layout comes f
 the fxceless/bbc-mods chainsaw research, by way of
 [Quicksilver World Controls](https://github.com/WinterMeat/QuickSilverVI-TheBoys)
 (a fork of ApolloVulpez's QuicksilverVI), which also supplied the ragdoll request.
-VISE is by letilav0 and contributors.
+The three bullet-dismemberment switches were found by Ridz in GoreVI; Overkill writes
+them anew against the game's code. VISE is by letilav0 and contributors.
 
 ## License
 
