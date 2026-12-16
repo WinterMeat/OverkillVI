@@ -35,9 +35,12 @@
 #include <utility>
 #include <vector>
 #include <tlhelp32.h>
+#include <type_traits>
 
 #include "vise.hpp"
 #include "vise_natives.hpp"
+#include "kerosene_abi.h"
+#pragma comment(lib, "user32.lib") // the setup guide reads the keyboard
 #include "vise_game.hpp"
 
 // ------------------------------------------------------------------ gore API (C ABI)
@@ -69,7 +72,7 @@ typedef const OverkillGoreV1*(VISE_CALL* OverkillGoreGetV1)(void);
 
 namespace overkill {
 
-inline constexpr const char* kVersion = "1.2.0";
+inline constexpr const char* kVersion = "1.3.0";
 
 namespace {
 
@@ -137,6 +140,7 @@ struct Config {
     bool log = false;
     int ini_changes = 0;        // when overkill.ini is edited by hand while the game runs: IniChanges order
 } g_cfg;
+bool g_setup_done = false; // the setup guide was finished or closed once (SetupDone; kept out of presets)
 enum IniChanges { IniAsk, IniAlways, IniOff };
 constexpr const char* kIniChangesKeys[3] = {"Ask", "Always", "Off"};
 
@@ -171,6 +175,52 @@ void logf(vise_log_level_t level, const char* fmt, ...)
     va_end(ap);
     if (n > 0) g_host.log(level, std::string_view(buf, std::min<size_t>(n, sizeof buf - 1)));
 }
+
+// ------------------------------------------------------------------ ViceHook
+// ViceHook's exports, looked up at run time: the real ViceHook under Kerosene, or VISE's own ViceHook bridge
+// (VISE loads it beside vise_core.dll). The setup guide draws with them; a ViceHook-only install also runs
+// Overkill through them (overkill.cpp).
+namespace vh {
+struct Api {
+    HMODULE mod = nullptr;
+    void (*drawRect)(float, float, float, float, uint32_t) = nullptr;
+    void (*drawText)(const char*, float, float, float, uint32_t, int) = nullptr;
+    float (*getTextWidth)(const char*, float) = nullptr;
+    void (*blockGameInput)(uint32_t) = nullptr;
+    BOOL (*getPadState)(VhPad*) = nullptr;
+    void (*showNotification)(const char*) = nullptr;
+    void (*logLine)(const char*) = nullptr;
+    void* (*getGameBase)() = nullptr;
+    void (*scriptRegister)(HMODULE, void (*)()) = nullptr;
+    void (*scriptWait)(DWORD) = nullptr;
+    void (*unloadHandlerRegister)(HMODULE, void (*)()) = nullptr;
+    void (*nativeInit)(uint64_t) = nullptr;
+    void (*nativePush64)(uint64_t) = nullptr;
+    uint64_t* (*nativeCall)() = nullptr;
+    BOOL (*nativeExists)(uint64_t) = nullptr;
+    using KeyFn = void (*)(DWORD, WORD, BYTE, BOOL, BOOL, BOOL, BOOL);
+    void (*keyboardHandlerRegister)(KeyFn) = nullptr;
+    void (*keyboardHandlerUnregister)(KeyFn) = nullptr;
+    bool load()
+    {
+        if (mod) return true;
+        HMODULE m = GetModuleHandleW(L"ViceHook.dll");
+        if (!m) return false;
+        auto get = [m](auto& f, const char* name) { f = reinterpret_cast<std::remove_reference_t<decltype(f)>>(GetProcAddress(m, name)); };
+        get(drawRect, "drawRect"); get(drawText, "drawText"); get(getTextWidth, "getTextWidth");
+        get(blockGameInput, "blockGameInput"); get(getPadState, "getPadState"); get(showNotification, "showNotification");
+        get(logLine, "logLine"); get(getGameBase, "getGameBase"); get(scriptRegister, "scriptRegister");
+        get(scriptWait, "scriptWait"); get(unloadHandlerRegister, "unloadHandlerRegister");
+        get(nativeInit, "nativeInit"); get(nativePush64, "nativePush64"); get(nativeCall, "nativeCall");
+        get(nativeExists, "nativeExists");
+        get(keyboardHandlerRegister, "keyboardHandlerRegister"); get(keyboardHandlerUnregister, "keyboardHandlerUnregister");
+        mod = m;
+        return true;
+    }
+    bool can_draw() { return load() && drawRect && drawText; }
+};
+inline Api api;
+} // namespace vh
 
 // ------------------------------------------------------------------ memory
 
@@ -1856,6 +1906,7 @@ void read_config()
     }
     read_tuning();
     g_cfg.log = read_bool("Logging", false);
+    g_setup_done = read_bool("SetupDone", false);
     {
         char v[16];
         GetPrivateProfileStringA(g_section, "IniChanges", kIniChangesKeys[IniAsk], v, sizeof v, g_ini);
@@ -2009,8 +2060,10 @@ struct MenuApi { // vise-menu public extension ABI v1
     int32_t(VISE_CALL* is_open)();
 };
 
+namespace guide { bool available(); void open(); }
+
 namespace menu {
-enum Row { IniApply, IniAlwaysApply, IniStopAsking, Enabled, SurviveSmall, SurviveLarge, Dying, Spare, SpareStory, Blood, Logging, IniMode,
+enum Row { IniApply, IniAlwaysApply, IniStopAsking, Guide, Enabled, SurviveSmall, SurviveLarge, Dying, Spare, SpareStory, Blood, Logging, IniMode,
            KillCam, CamRange, SlowSpeed, Cooldown, CamKind, CamFirst, CamLast = CamFirst + 5 * 5 - 1, CamMore, AdvLongFrom, AdvHold, AdvFreeze, AdvFly,
            TMode, TType, TWeapon, TOwn, TCut, TPartFirst, TPartLast = TPartFirst + kTuneParts - 1, TFallTo, TFallFrom, TFallMin,
            TDrop, TuneRealism, TuneScaled, PresetSlot, PresetFirst, PresetLast = PresetFirst + 2 * kPresets - 1, Count };
@@ -2126,6 +2179,7 @@ std::array<std::string, Count> labels()
 {
     std::array<std::string, Count> l;
     char b[96];
+    if (guide::available()) l[Guide] = "Open the setup guide";
     l[Enabled] = "Overkill dismemberment";
     l[Dying] = "Maimed peds crawl and die slowly";
     std::snprintf(b, sizeof b, "   Lose a hand or a foot: %.0f%% live on, writhing (press to change)", g_cfg.survive_small);
@@ -2245,6 +2299,8 @@ std::array<std::string, Count> labels()
 }
 const char* describe(int row)
 {
+    if (row == Guide)
+        return "A step-by-step guide through Overkill's main settings: what each one does, with the choice to change it as you go.";
     if (row >= TPartFirst && row < TPartLast)
         return "How much of a person's health one hit on this part must take (after range falloff) to take it off. Lower comes off easier; 'never' keeps it on. Changing it gives this weapon or type its own settings. Each press steps through 5, 10, 15, 20, 25, 30, 35, 40, 50, 60, 75, 90, 100% and never.";
     if (const int k = cam_kind(row); k >= 0) {
@@ -2368,6 +2424,7 @@ void tick()
         if (row == CamKind) { sel_cam = (sel_cam + 1) % 5; continue; }
         if (row == CamMore) { cam_more = !cam_more; continue; }
         if (row == PresetSlot) { sel_preset = (sel_preset + 1) % kPresets; continue; }
+        if (row == Guide) { guide::open(); continue; }
         if (row == TWeapon) { next_weapon(); continue; }
         const ConfigText before = config_text();
         if (row == TMode) g_tune.mode = (g_tune.mode + 1) % 3;
@@ -2484,6 +2541,390 @@ void tick()
     if (api) build();
 }
 } // namespace menu
+
+// ------------------------------------------------------------------ Kerosene menu
+// Under Kerosene (no vise-menu), the same rows as Kerosene addon pages: every row made once, then its label,
+// visibility and switch kept in step with the VISE rows' text each frame.
+namespace kero {
+const KeroseneApiV1* api = nullptr;
+KeroMenu root = 0, cam = 0, tune = 0, presets = 0;
+std::array<KeroItem, menu::Count> item{};
+std::array<std::string, menu::Count> label;
+std::array<int8_t, menu::Count> tog{}, vis{};
+bool built = false;
+
+void reset() { built = false; item.fill(0); root = cam = tune = presets = 0; }
+void attach(const KeroseneApiV1* a)
+{
+    if (a && !KEROSENE_API_HAS(a, item_set_description)) {
+        logf(VISE_LOG_WARN, "overkill: this Kerosene is too old for Overkill's pages (needs addon ABI 1.1, Kerosene 0.10 or later)");
+        a = nullptr;
+    }
+    if (a != api) { api = a; reset(); }
+}
+std::string clip(const std::string& t) { return t.size() > 96 ? t.substr(0, 93) + "..." : t; }
+const char* text_or(const char* t) { return t ? t : ""; }
+KeroMenu page_menu(int r)
+{
+    const char* p = menu::page_of(r);
+    return p == menu::cam_page_id ? cam : p == menu::tune_page_id ? tune : p == menu::presets_page_id ? presets : root;
+}
+void build()
+{
+    void* c = api->context;
+    root = api->menu_create(c, "Overkill");
+    cam = api->menu_create(c, "Overkill: Kill cam");
+    tune = api->menu_create(c, "Overkill: Weapons and gore");
+    presets = api->menu_create(c, "Overkill: Presets");
+    if (!root || !cam || !tune || !presets) {
+        logf(VISE_LOG_WARN, "overkill: Kerosene would not make Overkill's pages");
+        api = nullptr;
+        return;
+    }
+    const auto l = menu::labels();
+    for (int r = 0; r < menu::Count; ++r) {
+        void* user = reinterpret_cast<void*>(intptr_t(r + 1));
+        const std::string text = clip(l[r].empty() ? std::string("-") : l[r]);
+        if (bool* f = menu::flag(r)) {
+            item[r] = api->add_toggle(c, page_menu(r), text.c_str(), text_or(menu::describe(r)), *f ? 1 : 0,
+                                      reinterpret_cast<KeroToggleFn>(&menu::on_toggle), user);
+            tog[r] = *f ? 1 : 0;
+        } else {
+            item[r] = api->add_action(c, page_menu(r), text.c_str(), text_or(menu::describe(r)),
+                                      reinterpret_cast<KeroActionFn>(&menu::on_action), user);
+        }
+        label[r] = l[r];
+        vis[r] = 1;
+        if (l[r].empty() && item[r]) { api->item_set_visible(c, item[r], 0); vis[r] = 0; }
+    }
+    api->add_link(c, root, "Overkill: Kill cam", "Slow motion and a camera on your kills: which kills, basic or advanced, how often and how long.", cam);
+    api->add_link(c, root, "Overkill: Weapons and gore", "What it takes to cut, per weapon type and per weapon: each body part, range falloff, and whether limbs drop or fly.", tune);
+    api->add_link(c, root, "Overkill: Presets", "Load the built-in Realistic Weapons or Rockstar Weapons tuning, or save all your Overkill settings to a preset slot and load them back.", presets);
+    built = true;
+    logf(VISE_LOG_INFO, "overkill: settings pages added to Kerosene (Addons > Overkill)");
+}
+void sync()
+{
+    if (!api) return;
+    if (!built) { build(); if (!built) return; }
+    void* c = api->context;
+    const auto l = menu::labels();
+    for (int r = 0; r < menu::Count; ++r) {
+        if (!item[r]) continue;
+        if (l[r] != label[r]) {
+            if (!l[r].empty()) {
+                api->item_set_label(c, item[r], clip(l[r]).c_str());
+                api->item_set_description(c, item[r], text_or(menu::describe(r)));
+            }
+            label[r] = l[r];
+        }
+        const int8_t v = l[r].empty() ? 0 : 1;
+        if (v != vis[r]) { api->item_set_visible(c, item[r], v); vis[r] = v; }
+        if (bool* f = menu::flag(r)) {
+            const int8_t t = *f ? 1 : 0;
+            if (t != tog[r]) { api->item_set_toggle(c, item[r], t); tog[r] = t; }
+        }
+    }
+}
+} // namespace kero
+
+// ------------------------------------------------------------------ setup guide
+// A window over the game that walks through the main settings, one step at a time, using the menu's own rows
+// (their text, explanation and press), so a choice here is the same as one in the menu. Opens by itself once,
+// on the first run, and from the menu any time. Drawn with ViceHook's overlay (Kerosene's ViceHook, or VISE's
+// ViceHook bridge). Keyboard: arrows, Enter, Backspace, Esc. Pad: d-pad, A, B.
+namespace guide {
+using namespace menu;
+struct Step { const char* title; const char* text; std::vector<int> rows; };
+const std::vector<Step>& steps()
+{
+    static const std::vector<Step> s = [] {
+        std::vector<Step> v = {
+            {"Welcome to Overkill",
+             "Overkill makes heavy hits tear people apart, piece by piece, and gives your best kills a slow-motion kill cam. "
+             "This guide goes through the main settings and says what each one does. Every choice is saved as you make it, "
+             "and you can open this guide again from the Overkill menu.",
+             {Enabled}},
+            {"How easily limbs come off",
+             "Every weapon has its own damage needed to take off each body part. Start from one of the two built-in tunings. "
+             "You can fine-tune single weapons later on the Overkill: Weapons and gore page.",
+             {TuneScaled, TuneRealism, TMode}},
+            {"After a limb comes off",
+             "Losing the head always kills. Someone who loses a hand, a foot or a bigger piece goes down in the game's injured "
+             "state, conscious and writhing. These chances decide who lives on and who bleeds out.",
+             {SurviveSmall, SurviveLarge, Dying, Blood}},
+            {"Who is left alone",
+             "Overkill can leave your partner, your group and the game's story characters alone. They still take the game's "
+             "own damage.",
+             {Spare, SpareStory}},
+            {"Kill cam",
+             "Your kills can get slow motion and a camera on the victim. Basic sweeps round them; advanced freezes time and "
+             "flies the camera in to a close-up.",
+             {KillCam, SlowSpeed, Cooldown, CamRange}},
+            {"Kill cam for each kind of kill",
+             "Driving, headshot, other gunshot, explosion and bleed-out kills each have their own kill cam settings. "
+             "Pick a kind of kill, then set it up; pick the next kind to set that one.",
+             {CamKind}},
+            {"All set",
+             "That's the main settings done. More are in the Overkill menu: long shots on Overkill: Kill cam, every weapon on "
+             "Overkill: Weapons and gore, and three slots to save your setup on Overkill: Presets.",
+             {IniMode}},
+        };
+        for (int r = CamFirst; r <= CamLast; ++r) v[5].rows.push_back(r);
+        return v;
+    }();
+    return s;
+}
+
+bool is_open = false;
+int step = 0, sel = 0;
+bool auto_tried = false;
+double flash_until = 0;
+std::string flash;
+enum Key { KUp, KDown, KLeft, KRight, KOk, KBack, KClose, KCount };
+bool prev[KCount]{};
+double next_repeat[KCount]{};
+// Keys and pad buttons as ViceHook's key handler sees them: under ViceHook, blocking the game's keyboard (below)
+// also hides it from GetAsyncKeyState, but the handler still gets every key, and pad buttons as VK_GAMEPAD_*.
+bool g_key[256]{};
+bool g_handler = false;
+void on_key(DWORD key, WORD, BYTE, BOOL, BOOL, BOOL, BOOL up)
+{
+    if (key < 256) g_key[key] = !up;
+}
+// The game's own controls, turned off each frame while the guide is open, as VISE's menu does while it is open
+// (the same set, pads 0 and 2). Under Kerosene, ViceHook's blockGameInput also holds the keyboard and pad.
+constexpr int32_t kControls[] = {-1860390754, 1141111167, -1384133541, 1710877787, 1138488863, 814057702, -69749786, -875187602, 285921746, 1662638961, 97156178, -1503741260, -558677229, -944425974, 359624985, 1840825903, 2080465600, 1291350480, -578604409, 1477198963, -824104112, -640622144, -1879280170, -822242784, -17122892, 130948705, -128997553, 559666674, 1925351654, -485697785, -1404316431, -1220818313, -719620017, -562475458, -197984200, -674562833, 1671483992, 1708280984};
+void disable_controls()
+{
+    for (int32_t pad : {0, 2})
+        for (int32_t c : kControls) g_inv.invoke_void(vise::natives::PAD::DISABLE_CONTROL_ACTION, pad, c, true);
+}
+void hook_keys(bool on)
+{
+    if (on == g_handler) return;
+    if (on && vh::api.keyboardHandlerRegister) { vh::api.keyboardHandlerRegister(on_key); g_handler = true; }
+    else if (!on && g_handler) {
+        if (vh::api.keyboardHandlerUnregister) vh::api.keyboardHandlerUnregister(on_key);
+        g_handler = false;
+        std::memset(g_key, 0, sizeof g_key);
+    }
+}
+
+bool available() { return vh::api.can_draw(); }
+void open()
+{
+    if (!available()) return;
+    is_open = true;
+    step = 0;
+    sel = 0;
+    for (bool& p : prev) p = true; // the key that opened it does not act at once
+    hook_keys(true);
+}
+void close()
+{
+    is_open = false;
+    hook_keys(false);
+    if (!g_setup_done) {
+        g_setup_done = true;
+        WritePrivateProfileStringA("overkill", "SetupDone", "true", g_ini);
+        g_ini_seen = ini_stamp();
+    }
+}
+
+// a row's menu text without the menu's "(press ...)" hints, and with its switch state
+std::string shown_text(int r, const std::string& l)
+{
+    std::string t = l;
+    for (size_t p; (p = t.find(" (press")) != std::string::npos;) {
+        const size_t e = t.find(')', p);
+        t.erase(p, e == std::string::npos ? std::string::npos : e - p + 1);
+    }
+    const size_t b = t.find_first_not_of(' ');
+    t = b == std::string::npos ? std::string() : t.substr(b);
+    if (bool* f = flag(r)) t += *f ? ":  On" : ":  Off";
+    return t;
+}
+
+struct Entry { int row; int kind; std::string text; }; // kind 0 row, 1 next/finish, 2 back, 3 close
+std::vector<Entry> entries(const std::array<std::string, Count>& l)
+{
+    std::vector<Entry> e;
+    const Step& s = steps()[step];
+    for (int r : s.rows) if (!l[r].empty()) e.push_back({r, 0, shown_text(r, l[r])});
+    const bool last = step + 1 == int(steps().size());
+    e.push_back({-1, 1, last ? "Finish" : "Next"});
+    if (step > 0) e.push_back({-1, 2, "Back"});
+    if (!last) e.push_back({-1, 3, "Close the guide"});
+    return e;
+}
+
+bool focused()
+{
+    DWORD pid = 0;
+    GetWindowThreadProcessId(GetForegroundWindow(), &pid);
+    return pid == GetCurrentProcessId();
+}
+void poll(bool down[KCount])
+{
+    const bool f = focused();
+    auto k = [f](int vk) { return g_key[vk] || (f && (GetAsyncKeyState(vk) & 0x8000) != 0); };
+    down[KUp] = k(VK_UP) || g_key[0xCB] || g_key[0xD3];    // VK_GAMEPAD_DPAD_UP, left stick up
+    down[KDown] = k(VK_DOWN) || g_key[0xCC] || g_key[0xD4];
+    down[KLeft] = k(VK_LEFT) || g_key[0xCD] || g_key[0xD6];
+    down[KRight] = k(VK_RIGHT) || g_key[0xCE] || g_key[0xD5];
+    down[KOk] = k(VK_RETURN) || g_key[0xC3];               // VK_GAMEPAD_A
+    down[KBack] = k(VK_BACK) || g_key[0xC4];               // VK_GAMEPAD_B
+    down[KClose] = k(VK_ESCAPE);
+    VhPad p{};
+    if (vh::api.getPadState && vh::api.getPadState(&p)) {
+        down[KUp] |= (p.buttons & 0x0001) != 0 || p.thumbLY > 16000;
+        down[KDown] |= (p.buttons & 0x0002) != 0 || p.thumbLY < -16000;
+        down[KLeft] |= (p.buttons & 0x0004) != 0 || p.thumbLX < -16000;
+        down[KRight] |= (p.buttons & 0x0008) != 0 || p.thumbLX > 16000;
+        down[KOk] |= (p.buttons & 0x1000) != 0;   // A / cross
+        down[KBack] |= (p.buttons & 0x2000) != 0; // B / circle
+    }
+}
+// pressed this frame, with repeats while up/down/left/right are held
+bool pressed(int k, const bool down[KCount])
+{
+    const double now = GetTickCount64() / 1000.0;
+    bool hit = false;
+    if (down[k] && !prev[k]) { hit = true; next_repeat[k] = now + .4; }
+    else if (down[k] && k <= KRight && now >= next_repeat[k]) { hit = true; next_repeat[k] = now + .12; }
+    return hit;
+}
+
+void press_row(int r)
+{
+    void* user = reinterpret_cast<void*>(intptr_t(r + 1));
+    if (bool* f = flag(r)) on_toggle(user, *f ? 0 : 1);
+    else on_action(user);
+    if (r == TuneScaled || r == TuneRealism) {
+        flash = r == TuneScaled ? "Rockstar Weapons tuning loaded" : "Realistic Weapons tuning loaded";
+        flash_until = g_time + 2.5;
+    }
+}
+void go(int to)
+{
+    if (to >= int(steps().size())) { close(); return; }
+    step = (std::max)(0, to);
+    sel = 0;
+}
+
+float text_width(const std::string& t, float size)
+{
+    const float w = vh::api.getTextWidth ? vh::api.getTextWidth(t.c_str(), size) : 0.f;
+    return w > 0.f ? w : float(t.size()) * size * .3f;
+}
+std::vector<std::string> wrap(const std::string& text, float size, float max_w)
+{
+    std::vector<std::string> out;
+    std::string line, word;
+    auto flush_word = [&] {
+        if (word.empty()) return;
+        const std::string tryline = line.empty() ? word : line + " " + word;
+        if (!line.empty() && text_width(tryline, size) > max_w) { out.push_back(line); line = word; }
+        else line = tryline;
+        word.clear();
+    };
+    for (char ch : text) {
+        if (ch == ' ') flush_word();
+        else word += ch;
+    }
+    flush_word();
+    if (!line.empty()) out.push_back(line);
+    return out;
+}
+
+void draw(const std::vector<Entry>& e)
+{
+    auto& d = vh::api;
+    const float x = .27f, w = .46f, y = .13f, h = .74f, pad = .02f, inner = w - 2 * pad;
+    d.drawRect(x, y, w, h, 0x0C0E13EEu);
+    d.drawRect(x, y, w, .006f, 0xB3202AFFu);
+    char head[64];
+    std::snprintf(head, sizeof head, "OVERKILL SETUP   %d / %d", step + 1, int(steps().size()));
+    d.drawText(head, x + pad, y + .022f, .015f, 0x8A909CFFu, 0);
+    const Step& s = steps()[step];
+    d.drawText(s.title, x + pad, y + .045f, .03f, 0xFFFFFFFFu, 0);
+    float cy = y + .095f;
+    for (const auto& line : wrap(s.text, .018f, inner)) { d.drawText(line.c_str(), x + pad, cy, .018f, 0xD2D6DEFFu, 0); cy += .025f; }
+    cy += .02f;
+    for (int i = 0; i < int(e.size()); ++i) {
+        const bool on = i == sel;
+        const float rh = .036f;
+        if (e[i].kind != 0 && (i == 0 || e[i - 1].kind == 0)) cy += .012f; // a gap before the buttons
+        if (on) {
+            d.drawRect(x + pad - .006f, cy - .006f, inner + .012f, rh, 0x2A303CFFu);
+            d.drawRect(x + pad - .006f, cy - .006f, .003f, rh, 0xB3202AFFu);
+        }
+        const uint32_t col = e[i].kind == 0 ? (on ? 0xFFFFFFFFu : 0xC8CCD4FFu) : (on ? 0xFFFFFFFFu : 0x9CA3B0FFu);
+        d.drawText(e[i].text.c_str(), x + pad + .006f, cy, .02f, col, 0);
+        cy += rh + .004f;
+    }
+    // what the chosen row does
+    const char* about = nullptr;
+    if (sel < int(e.size())) {
+        if (e[sel].kind == 0) about = describe(e[sel].row);
+        else if (e[sel].kind == 1) about = step + 1 == int(steps().size()) ? "Close the guide. Open it again from the Overkill menu." : "On to the next step.";
+        else if (e[sel].kind == 2) about = "Back to the previous step.";
+        else about = "Close the guide; everything you set so far is kept. Open it again from the Overkill menu.";
+    }
+    float ay = y + h - .155f;
+    if (about) {
+        int n = 0;
+        for (const auto& line : wrap(about, .016f, inner)) {
+            if (++n > 4) break;
+            d.drawText(line.c_str(), x + pad, ay, .016f, 0xA7AEBBFFu, 0);
+            ay += .022f;
+        }
+    }
+    if (g_time < flash_until) d.drawText(flash.c_str(), x + w - pad, y + .022f, .015f, 0x7CD992FFu, 2);
+    d.drawText("Up/Down: choose   Enter or Left/Right: change   Backspace: back   Esc: close   (pad: d-pad, A, B)",
+               x + w / 2, y + h - .032f, .014f, 0x707786FFu, 1);
+}
+
+void tick()
+{
+    if (!is_open && !g_setup_done && !auto_tried && g_time > 20 && !slowmo::active && available()) {
+        // the first run: open once the player is in the world, not on a loading screen
+        const auto player = vise::game::Player::local(g_inv).ped_handle();
+        if (player.valid() && !g_inv.call<bool>(vise::natives::CAMERA::IS_SCREEN_FADED_OUT) &&
+            !g_inv.call<bool>(vise::natives::DLC::GET_IS_LOADING_SCREEN_ACTIVE)) {
+            auto_tried = true;
+            open();
+            if (vh::api.showNotification) vh::api.showNotification("Overkill: first-time setup. Esc closes it; it's also in the Overkill menu.");
+        }
+    }
+    if (!is_open) return;
+    if (!available()) { is_open = false; hook_keys(false); return; }
+    if (vh::api.blockGameInput) vh::api.blockGameInput(VH_BLOCK_KEYBOARD | VH_BLOCK_PAD_NAV);
+    disable_controls();
+    const auto l = labels();
+    auto e = entries(l);
+    sel = std::clamp(sel, 0, int(e.size()) - 1);
+    bool down[KCount]{};
+    poll(down);
+    bool hit[KCount];
+    for (int k = 0; k < KCount; ++k) hit[k] = pressed(k, down);
+    for (int k = 0; k < KCount; ++k) prev[k] = down[k];
+    if (hit[KClose]) { close(); return; }
+    if (hit[KUp]) sel = (sel + int(e.size()) - 1) % int(e.size());
+    if (hit[KDown]) sel = (sel + 1) % int(e.size());
+    const Entry cur = e[sel];
+    if (hit[KBack]) { if (step > 0) go(step - 1); else { close(); return; } }
+    else if (hit[KOk] || hit[KLeft] || hit[KRight]) {
+        if (cur.kind == 0) press_row(cur.row);
+        else if (hit[KLeft] && !hit[KOk]) { if (step > 0) go(step - 1); }
+        else if (cur.kind == 1) { go(step + 1); if (!is_open) return; }
+        else if (cur.kind == 2) go(step - 1);
+        else if (hit[KOk]) { close(); return; }
+    }
+    draw(entries(l));
+}
+} // namespace guide
 
 // ------------------------------------------------------------------ lifecycle
 
@@ -2734,12 +3175,17 @@ inline void tick(double dt)
     }
     if (g_deferring) return;
     menu::tick();
+    kero::sync();
+    guide::tick();
     if (!g_cfg.enabled || !game::available) { slowmo::stop(); return; }
     slowmo::tick();
     aftermath_tick();
     bleed_tick();
     scan();
 }
+
+// Kerosene's addon table (kerosene_addon_init), or NULL when it goes (kerosene_addon_shutdown).
+inline void kerosene_attach(const KeroseneApiV1* api) { kero::attach(api); }
 
 // For a host that bundles Overkill and owns the engine's minimum slowed step: true while the kill cam runs,
 // when that minimum should be made tiny so the slowed world moves every frame.
@@ -2751,6 +3197,9 @@ inline void stop()
     slowmo::stop();
     fine_time::remove();
     drop_menu();
+    guide::is_open = false;
+    guide::hook_keys(false);
+    kero::reset();
     g_falls.clear();
     g_bleeders.clear();
     if (g_started && !g_bundled) SetEnvironmentVariableW(kStandaloneMarker, nullptr);

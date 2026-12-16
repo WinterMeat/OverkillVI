@@ -1,6 +1,7 @@
 # Overkill VI
 
-A [VISE](https://github.com/letilav0/VISE) plugin for **GTA VI 1.0.2.1** that makes
+A plugin for **GTA VI 1.0.2.1**, for [VISE](https://github.com/letilav0/VISE) or
+[Kerosene](https://kerosene.gg/), that makes
 heavy damage tear people apart, piece by piece. A bullet, a car or a blast takes off
 the exact piece it hits: a hand, a forearm, an upper arm, a foot, a calf, a thigh or
 the head. A direct hit from a tank shell, rocket or grenade blows the whole body apart.
@@ -11,6 +12,17 @@ freezes at the kill and the camera flies to the victim.
 
 It uses the game's own dismemberment, injury, ragdoll, camera and blood-pool systems,
 so everything you see is the game's native effect. It adds no models, textures or sounds.
+
+## What's new in 1.3.0
+
+- **Works with Kerosene.** The same `overkill.asi` now runs under VISE or under ViceHook,
+  the script hook Kerosene installs. With Kerosene, Overkill's settings pages appear in
+  Kerosene's menu under **Addons > Overkill**. See [Install](#install).
+- **Setup guide.** The first time you play with Overkill, a window walks you through the
+  main settings: what each one does, with the choice to change it as you go. Open it again
+  any time from the top of the Overkill menu page. Under Kerosene the game takes no input
+  while it is open; under VISE it holds the game's input as much as VISE's own menu does,
+  so your character may still move.
 
 ## What's new in 1.2.0
 
@@ -232,7 +244,9 @@ Kill Shot" camera (in the game's settings); lower its frequency if you get both.
 
 ## Requirements
 
-- GTA VI **1.0.2.1**, running under VODKA or larp with **VISE** installed.
+- GTA VI **1.0.2.1**, running under VODKA, larp or another emulator with either
+  **VISE**, or **Kerosene** (which brings ViceHook). The setup guide needs ViceHook's
+  overlay: Kerosene's own, or the ViceHook bridge that comes with VISE.
 - Overkill checks the game code it calls at startup. On any other build it turns
   itself off and logs why, instead of risking a crash.
 - Don't run it together with GoreVI: both switch on the same parts of the game's
@@ -240,19 +254,21 @@ Kill Shot" camera (in the game's settings); lower its frequency if you get both.
 
 ## Install
 
-1. Download `OverkillVI-1.0.1.zip` from
+1. Download the latest `OverkillVI` zip from
    [Releases](https://github.com/WinterMeat/OverkillVI/releases/latest).
-2. Copy `overkill.asi`, and optionally `overkill.ini`, into your VISE `plugins`
-   folder (for VODKA: `%LOCALAPPDATA%\VODKA\plugins`). When updating, keep your
-   existing `overkill.ini`: new settings get their defaults.
-3. Start the game. VISE only loads new plugins at startup, so restart if the game
-   is already running.
+2. Copy `overkill.asi`, and optionally `overkill.ini`, into one folder, depending on what you use:
+   - **VISE:** its `plugins` folder (for VODKA: `%LOCALAPPDATA%\VODKA\plugins`).
+   - **Kerosene:** its `mods` folder, next to `Kerosene.asi` and `ViceHook.dll`.
 
-`vise.log` should contain:
+   Use one or the other, not both. When updating, keep your existing `overkill.ini`:
+   new settings get their defaults.
+3. Start the game. Restart if it is already running (under Kerosene, Insert also
+   reloads plugins).
+
+The log (`vise.log` under VISE, `ViceHook.log` under Kerosene) should contain:
 
 ```text
-[INFO] overkill 1.0.1: dismemberment signatures verified; explosions=1 vehicles=1 gunshots=1 share=0.50 kill_cam=1 dying=1
-[INFO] loaded plugin 'overkill.asi'
+overkill 1.3.0: dismemberment signatures verified; tuning=ByWeapon kill_cam=1 dying=1
 ```
 
 ## Updating from Quicksilver
@@ -268,11 +284,15 @@ built-in copy stands down (no double cuts or double blood), and both use the sam
 
 ## Settings
 
-Open the VISE menu (F4 or Insert) and go to **Extensions & Custom Menus > Overkill**;
+Open the VISE menu (F4 or Insert) and go to **Extensions & Custom Menus > Overkill**
+(under Kerosene: its menu, F4, then **Addons > Overkill**);
 the kill cam rows are on **Overkill: Kill cam**, the weapon tuning on
 **Overkill: Weapons and gore** (see [Weapon tuning](#weapon-tuning)), and the built-in
 tunings and presets on **Overkill: Presets**.
-Changes apply immediately and are saved to `plugins\overkill.ini`. Rows marked
+The top row, **Open the setup guide**, walks through the main settings one step at a time
+(keyboard: arrows, Enter, Backspace, Esc; pad: d-pad, A, B). It opens by itself the first
+time you play, until you finish or close it once (`SetupDone` in `overkill.ini`).
+Changes apply immediately and are saved to `overkill.ini` beside `overkill.asi`. Rows marked
 "(press)" step through their values each time you press them. Editing `overkill.ini` while the game runs works
 too: by default the Overkill page asks whether to apply the edits (see `IniChanges`).
 
@@ -350,8 +370,8 @@ With logging on, it looks like:
 
 You need Visual Studio 2022 with the C++ x64 tools. Run `build.bat`; it produces
 `overkill.asi`. All of Overkill's logic is in `overkill_core.hpp`, which
-`overkill.cpp` wraps as a VISE plugin. The VISE
-SDK headers are in `include/`.
+`overkill.cpp` wraps as a VISE plugin, a ViceHook script and a Kerosene addon. The VISE
+SDK headers and Overkill's own declarations of the Kerosene addon ABI are in `include/`.
 
 ## Credits
 
