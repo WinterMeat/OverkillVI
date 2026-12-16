@@ -1,0 +1,4 @@
+name = "Overkill VI"
+version = "1.3.0"
+description = "Heavy hits tear off the limb they land on; your best kills get a kill cam."
+library = "libOverkill.so"
