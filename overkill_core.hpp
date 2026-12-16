@@ -19,7 +19,6 @@
 // A bundled copy stands down while the standalone overkill.asi is loaded.
 #pragma once
 
-#include <windows.h>
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -34,13 +33,15 @@
 #include <unordered_map>
 #include <utility>
 #include <vector>
-#include <tlhelp32.h>
 #include <type_traits>
 
+#include "overkill_os.hpp"
 #include "vise.hpp"
 #include "vise_natives.hpp"
+#ifdef _WIN32
 #include "kerosene_abi.h"
 #pragma comment(lib, "user32.lib") // the setup guide reads the keyboard
+#endif
 #include "vise_game.hpp"
 
 // ------------------------------------------------------------------ gore API (C ABI)
@@ -82,7 +83,7 @@ vise::Host g_host{nullptr};
 vise::game::NativeInvoker g_inv;
 uintptr_t g_base = 0;
 double g_time = 0;
-char g_ini[MAX_PATH * 2] = {};
+char g_ini[os::kPathMax] = {};
 const char* g_section = "overkill"; // ini section read and written: the live settings, or a preset
 
 // kill cam kinds, in Config::cam_on / cam_chance order (ini keys KillCam<Kind> and KillCam<Kind>Chance)
@@ -176,6 +177,7 @@ void logf(vise_log_level_t level, const char* fmt, ...)
     if (n > 0) g_host.log(level, std::string_view(buf, std::min<size_t>(n, sizeof buf - 1)));
 }
 
+#ifdef _WIN32
 // ------------------------------------------------------------------ ViceHook
 // ViceHook's exports, looked up at run time: the real ViceHook under Kerosene, or VISE's own ViceHook bridge
 // (VISE loads it beside vise_core.dll). The setup guide draws with them; a ViceHook-only install also runs
@@ -221,39 +223,16 @@ struct Api {
 };
 inline Api api;
 } // namespace vh
+#endif
 
 // ------------------------------------------------------------------ memory
 
-bool safe_copy(void* dst, const void* src, size_t n)
-{
-    __try {
-        std::memcpy(dst, src, n);
-        return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
-}
+using os::safe_copy;
 
 template <typename T>
 bool rd(uintptr_t addr, T& out)
 {
     return addr > 0x10000 && safe_copy(&out, reinterpret_cast<const void*>(addr), sizeof(T));
-}
-
-uintptr_t find_image_base()
-{
-    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, GetCurrentProcessId());
-    if (snap == INVALID_HANDLE_VALUE) return 0;
-    MODULEENTRY32W e{};
-    e.dwSize = sizeof e;
-    uintptr_t found = 0;
-    for (BOOL ok = Module32FirstW(snap, &e); ok; ok = Module32NextW(snap, &e))
-        if (wcsstr(e.szModule, L"larp-image")) {
-            found = reinterpret_cast<uintptr_t>(e.modBaseAddr);
-            break;
-        }
-    CloseHandle(snap);
-    return found;
 }
 
 // ------------------------------------------------------------------ game ABI (1.0.2.1)
@@ -294,10 +273,6 @@ struct alignas(16) Request {
 };
 static_assert(sizeof(Request) == 0x80 && offsetof(Request, limbs) == 0x60 && offsetof(Request, force) == 0x6E);
 
-using Construct = void(__fastcall*)(Request*);
-using Execute = uint8_t(__fastcall*)(uintptr_t, Request*);
-using EntityToHandle = void(__fastcall*)(void*, vise::NativeHandle*, int);
-
 bool available = false;
 
 template <size_t N>
@@ -307,12 +282,56 @@ bool matches(uintptr_t at, const uint8_t (&want)[N])
     return safe_copy(got, reinterpret_cast<const void*>(at), N) && std::memcmp(got, want, N) == 0;
 }
 
+bool signatures_match(uintptr_t base)
+{
+    return base && matches(base + ctor_rva, ctor_sig) && matches(base + execute_rva, execute_sig) &&
+           matches(base + mask_helper_rva, mask_sig) && matches(base + 0x033A8EDD, force_sig);
+}
 bool verify()
 {
-    available = g_base && matches(g_base + ctor_rva, ctor_sig) && matches(g_base + execute_rva, execute_sig) &&
-                matches(g_base + mask_helper_rva, mask_sig) && matches(g_base + 0x033A8EDD, force_sig);
+    available = signatures_match(g_base);
     return available;
 }
+
+#ifdef _WIN32
+// A mapped 64-bit image big enough to be the game, whose code is the code Overkill calls.
+bool is_game(uintptr_t base)
+{
+    uint16_t mz = 0, magic = 0;
+    uint32_t pe = 0, sig = 0, size = 0;
+    return rd(base, mz) && mz == IMAGE_DOS_SIGNATURE && rd(base + 0x3C, pe) && pe < 0x1000 && rd(base + pe, sig) &&
+           sig == IMAGE_NT_SIGNATURE && rd(base + pe + 24, magic) && magic == IMAGE_NT_OPTIONAL_HDR64_MAGIC &&
+           rd(base + pe + 24 + 56, size) && size > pool_rva && signatures_match(base);
+}
+
+// The game's image: larp and VODKA name it larp-image-*; other runtimes name it differently or map it without
+// the Windows loader, so failing that it is the image whose code matches.
+uintptr_t find_image_base()
+{
+    uintptr_t found = 0;
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, GetCurrentProcessId());
+    if (snap != INVALID_HANDLE_VALUE) {
+        MODULEENTRY32W e{};
+        e.dwSize = sizeof e;
+        for (BOOL ok = Module32FirstW(snap, &e); ok; ok = Module32NextW(snap, &e)) {
+            const auto base = reinterpret_cast<uintptr_t>(e.modBaseAddr);
+            if (wcsstr(e.szModule, L"larp-image")) { found = base; break; }
+            if (!found && is_game(base)) found = base;
+        }
+        CloseHandle(snap);
+    }
+    MEMORY_BASIC_INFORMATION m{};
+    for (uintptr_t at = 0x10000; !found && VirtualQuery(reinterpret_cast<const void*>(at), &m, sizeof m);) {
+        const auto base = reinterpret_cast<uintptr_t>(m.BaseAddress);
+        if (m.State == MEM_COMMIT && m.BaseAddress == m.AllocationBase && is_game(base)) found = base;
+        if (base + m.RegionSize <= at) break;
+        at = base + m.RegionSize;
+    }
+    return found;
+}
+#else
+uintptr_t find_image_base() { return pengvin::host->title_base; }
+#endif
 
 struct Pool {
     uintptr_t storage = 0, flags = 0;
@@ -339,35 +358,36 @@ bool pool_id(const Pool& p, uint32_t index, uint32_t& id)
 
 bool to_handle(void* ent, vise::NativeHandle& h)
 {
-    __try {
-        reinterpret_cast<EntityToHandle>(g_base + entity_to_handle_rva)(ent, &h, 2);
-        return h.valid();
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
+    uint64_t ret = 0;
+    return os::call_game(g_base + entity_to_handle_rva, ret, reinterpret_cast<uintptr_t>(ent), reinterpret_cast<uintptr_t>(&h), 2) &&
+           h.valid();
 }
 
 int submit(uint32_t victim, uint32_t attacker, uint64_t limbs, float up, float spin, bool sever = false)
 {
     uintptr_t manager = 0;
     if (!available || !rd(g_base + manager_rva, manager) || manager < 0x10000) return -1;
-    __try {
-        Request r{};
-        reinterpret_cast<Construct>(g_base + ctor_rva)(&r);
-        r.victim = victim;
-        r.attacker = attacker;
-        r.other = invalid_ped;
-        r.impulse[0] = 0; r.impulse[1] = 0; r.impulse[2] = up; r.impulse[3] = 0;
-        r.spin[0] = spin; r.spin[1] = -spin; r.spin[2] = spin * .5f; r.spin[3] = 0;
-        r.limbs = limbs;
-        r.effects = 1;
-        r.partial = sever ? 1 : 0; // the game's other cut path (+0x6D): checks clothing first
-        r.force = 1;
-        return reinterpret_cast<Execute>(g_base + execute_rva)(manager, &r) ? 1 : 0;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    Request r{};
+    const auto request = reinterpret_cast<uintptr_t>(&r);
+    uint64_t ret = 0;
+    if (!os::call_game(g_base + ctor_rva, ret, request)) {
         available = false;
         return -2;
     }
+    r.victim = victim;
+    r.attacker = attacker;
+    r.other = invalid_ped;
+    r.impulse[0] = 0; r.impulse[1] = 0; r.impulse[2] = up; r.impulse[3] = 0;
+    r.spin[0] = spin; r.spin[1] = -spin; r.spin[2] = spin * .5f; r.spin[3] = 0;
+    r.limbs = limbs;
+    r.effects = 1;
+    r.partial = sever ? 1 : 0; // the game's other cut path (+0x6D): checks clothing first
+    r.force = 1;
+    if (!os::call_game(g_base + execute_rva, ret, manager, request)) {
+        available = false;
+        return -2;
+    }
+    return static_cast<uint8_t>(ret) ? 1 : 0;
 }
 } // namespace game
 
@@ -391,35 +411,7 @@ constexpr uint8_t death_orig[8] = {0x27, 0x00, 0x00, 0x7F, 0xC7, 0x48, 0x89, 0xF
 
 struct Site { uintptr_t at = 0; uint64_t orig = 0; bool on = false; };
 Site g_chance, g_limbs, g_death;
-uint8_t* g_stub = nullptr; // movss xmm0,[rip+1]; ret; <float chance>
-
-void* alloc_near(uintptr_t site, size_t size)
-{
-    SYSTEM_INFO si{};
-    GetSystemInfo(&si);
-    const uintptr_t gran = si.dwAllocationGranularity ? si.dwAllocationGranularity : 0x10000;
-    for (uintptr_t delta = gran; delta < 0x70000000ull; delta += gran * 16)
-        for (int sign = 1; sign >= -1; sign -= 2) {
-            uintptr_t hint = ((sign > 0) ? site + delta : site - delta) & ~(gran - 1);
-            if (hint < 0x10000) continue;
-            void* mem = VirtualAlloc(reinterpret_cast<void*>(hint), size, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
-            if (!mem) continue;
-            const auto d = reinterpret_cast<intptr_t>(mem) - static_cast<intptr_t>(site);
-            if (d > INT32_MIN / 2 && d < INT32_MAX / 2) return mem;
-            VirtualFree(mem, 0, MEM_RELEASE);
-        }
-    return nullptr;
-}
-
-bool store8(uintptr_t at, uint64_t value)
-{
-    DWORD old = 0;
-    if (!VirtualProtect(reinterpret_cast<void*>(at), 8, PAGE_EXECUTE_READWRITE, &old)) return false;
-    InterlockedExchange64(reinterpret_cast<volatile LONG64*>(at), static_cast<LONG64>(value));
-    VirtualProtect(reinterpret_cast<void*>(at), 8, old, &old);
-    FlushInstructionCache(GetCurrentProcess(), reinterpret_cast<void*>(at), 8);
-    return true;
-}
+uintptr_t g_stub = 0; // movss xmm0,[rip+8]; ret; <padding>; at +16 <float chance>
 
 // Writes `value` over the 8 bytes at base+rva if they are exactly `orig`.
 const char* apply(Site& s, uintptr_t rva, const uint8_t (&orig)[8], uint64_t value)
@@ -429,19 +421,20 @@ const char* apply(Site& s, uintptr_t rva, const uint8_t (&orig)[8], uint64_t val
     std::memcpy(&want, orig, 8);
     if (!rd(g_base + rva, now)) return "unreadable";
     if (now != want) return "already changed (GoreVI installed?)";
-    if (!store8(g_base + rva, value)) return "write failed";
+    if (!os::write_code(g_base + rva, &value)) return "write failed";
     s = {g_base + rva, want, true};
     return "on";
 }
 void undo(Site& s)
 {
-    if (s.on) store8(s.at, s.orig);
+    if (s.on) os::write_code(s.at, &s.orig);
     s.on = false;
 }
 
 void set_chance(float chance)
 {
-    if (g_stub) std::memcpy(g_stub + 9, &chance, 4);
+    float slot[2] = {chance, 0.f};
+    if (g_stub) os::write_code(g_stub + 16, slot);
 }
 
 void enable(bool full_limbs, bool post_mortem, float bullet_chance)
@@ -459,18 +452,15 @@ void enable(bool full_limbs, bool post_mortem, float bullet_chance)
     if (bullet_chance > 0.f) {
         const uintptr_t call_at = g_base + chance_site + 1;
         if (!g_stub) {
-            g_stub = static_cast<uint8_t*>(alloc_near(call_at, 64));
-            if (g_stub) {
-                const uint8_t code[] = {0xF3, 0x0F, 0x10, 0x05, 0x01, 0x00, 0x00, 0x00, 0xC3, 0, 0, 0, 0};
-                std::memcpy(g_stub, code, sizeof code);
-            }
+            const uint8_t code[24] = {0xF3, 0x0F, 0x10, 0x05, 0x08, 0x00, 0x00, 0x00, 0xC3};
+            g_stub = reinterpret_cast<uintptr_t>(os::place_near(call_at, code, sizeof code));
         }
         if (!g_stub) {
             logf(VISE_LOG_WARN, "overkill: gunshot chance: no memory near the game");
         } else {
             set_chance(bullet_chance / 100.f);
             uint64_t v; std::memcpy(&v, chance_orig, 8);
-            const int32_t rel = static_cast<int32_t>(reinterpret_cast<intptr_t>(g_stub) - static_cast<intptr_t>(call_at + 5));
+            const int32_t rel = static_cast<int32_t>(static_cast<intptr_t>(g_stub) - static_cast<intptr_t>(call_at + 5));
             std::memcpy(reinterpret_cast<uint8_t*>(&v) + 2, &rel, 4);
             logf(VISE_LOG_INFO, "overkill: gunshot dismemberment chance %.0f%%: %s", bullet_chance,
                  apply(g_chance, chance_site, chance_orig, v));
@@ -601,32 +591,10 @@ namespace fine_time {
 constexpr uintptr_t kMinRva = 0x06847660;                  // the engine's minimum slowed step (1/30 s)
 constexpr uintptr_t kSites[2] = {0x0222607D, 0x0222609C};  // vmovss xmm1|xmm3, [rip -> kMinRva]
 constexpr uint8_t kRegs[2] = {0x0D, 0x1D};
-float* value = nullptr;
+const void* value = nullptr;
 float original = 1.f / 30.f;
 uint8_t saved[2][8]{};
 bool ready = false, fine = false;
-bool write(uintptr_t at, const uint8_t* bytes)
-{
-    DWORD old = 0;
-    if (!VirtualProtect(reinterpret_cast<void*>(at), 8, PAGE_EXECUTE_READWRITE, &old)) return false;
-    std::memcpy(reinterpret_cast<void*>(at), bytes, 8);
-    VirtualProtect(reinterpret_cast<void*>(at), 8, old, &old);
-    FlushInstructionCache(GetCurrentProcess(), reinterpret_cast<void*>(at), 8);
-    return true;
-}
-void* alloc_near(uintptr_t site)
-{
-    for (uintptr_t delta = 0x10000; delta < 0x70000000ull; delta += 0x100000)
-        for (int sign = 1; sign >= -1; sign -= 2) {
-            const uintptr_t hint = ((sign > 0) ? site + delta : site - delta) & ~uintptr_t(0xFFFF);
-            void* mem = VirtualAlloc(reinterpret_cast<void*>(hint), 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
-            if (!mem) continue;
-            const auto d = reinterpret_cast<intptr_t>(mem) - static_cast<intptr_t>(site);
-            if (d > INT32_MIN / 2 && d < INT32_MAX / 2) return mem;
-            VirtualFree(mem, 0, MEM_RELEASE);
-        }
-    return nullptr;
-}
 uint8_t patched_code[2][8]{};
 bool patched = false;
 // Checks the two sites and makes our value; the code is changed only while the kill cam runs (set).
@@ -648,14 +616,14 @@ void install()
             return;
         }
     }
-    if (!value) value = static_cast<float*>(alloc_near(g_base + kSites[0]));
+    const float tiny = 1e-9f;
+    if (!value) value = os::place_near(g_base + kSites[0], &tiny, sizeof tiny);
     if (!value) return;
-    *value = 1e-9f;
     for (int i = 0; i < 2; ++i) {
         const uintptr_t site = g_base + kSites[i];
         std::memcpy(saved[i], expect[i], 8);
         std::memcpy(patched_code[i], expect[i], 8);
-        const int32_t disp = int32_t(intptr_t(value) - intptr_t(site + 8));
+        const int32_t disp = int32_t(reinterpret_cast<intptr_t>(value) - intptr_t(site + 8));
         std::memcpy(patched_code[i] + 4, &disp, 4);
     }
     ready = true;
@@ -671,10 +639,10 @@ void set(bool on)
         // only where the site still holds what we expect: another mod may have taken it since
         const uint8_t* want = on ? saved[i] : patched_code[i];
         if (std::memcmp(reinterpret_cast<const void*>(g_base + kSites[i]), want, 8) != 0) {
-            if (on) { if (i == 1) write(g_base + kSites[0], saved[0]); return; }
+            if (on) { if (i == 1) os::write_code(g_base + kSites[0], saved[0]); return; }
             continue;
         }
-        write(g_base + kSites[i], on ? patched_code[i] : saved[i]);
+        os::write_code(g_base + kSites[i], on ? patched_code[i] : saved[i]);
     }
     patched = fine = on;
 }
@@ -721,9 +689,7 @@ bool read_scale(float& out)
 }
 void set_scale(float v)
 {
-    uint8_t* lock = reinterpret_cast<uint8_t*>(g_base + scale_lock_rva);
-    DWORD old = 0;
-    if (VirtualProtect(lock, 1, PAGE_READWRITE, &old)) { *lock = 0; VirtualProtect(lock, 1, old, &old); }
+    os::clear_byte(g_base + scale_lock_rva);
     g_inv.invoke_void(vise::natives::MISC::SET_TIME_SCALE, v);
     last_set = v;
 }
@@ -1523,7 +1489,7 @@ bool parse_tune(const char* text, Tune& t)
 {
     std::string s = text;
     if (s.empty()) return false;
-    if (_stricmp(s.c_str(), "inherit") == 0) { t.own = false; return true; }
+    if (os::same_text(s.c_str(), "inherit")) { t.own = false; return true; }
     t.own = true;
     size_t i = 0;
     while (i < s.size()) {
@@ -1533,8 +1499,8 @@ bool parse_tune(const char* text, Tune& t)
         std::string tok = s.substr(i, j - i);
         i = j;
         if (tok.empty()) continue;
-        if (_stricmp(tok.c_str(), "cut") == 0) { t.cut = true; continue; }
-        if (_stricmp(tok.c_str(), "nocut") == 0) { t.cut = false; continue; }
+        if (os::same_text(tok.c_str(), "cut")) { t.cut = true; continue; }
+        if (os::same_text(tok.c_str(), "nocut")) { t.cut = false; continue; }
         const size_t eq = tok.find('=');
         if (eq == std::string::npos) continue;
         const std::string k = tok.substr(0, eq), v = tok.substr(eq + 1);
@@ -1544,14 +1510,14 @@ bool parse_tune(const char* text, Tune& t)
         };
         bool done = false;
         for (int p = 0; p < kTuneParts && !done; ++p)
-            if (_stricmp(k.c_str(), kTunePartKeys[p]) == 0) {
-                t.need[p] = _stricmp(v.c_str(), "never") == 0 ? kNever : num(v, .01f, 1.f, t.need[p]);
+            if (os::same_text(k.c_str(), kTunePartKeys[p])) {
+                t.need[p] = os::same_text(v.c_str(), "never") ? kNever : num(v, .01f, 1.f, t.need[p]);
                 done = true;
             }
         if (done) continue;
-        if (_stricmp(k.c_str(), "drop") == 0) t.drop = num(v, 0.f, 1.f, t.drop);
-        else if (_stricmp(k.c_str(), "falloff") == 0) {
-            if (_stricmp(v.c_str(), "off") == 0) { t.fall_to = 0; continue; }
+        if (os::same_text(k.c_str(), "drop")) t.drop = num(v, 0.f, 1.f, t.drop);
+        else if (os::same_text(k.c_str(), "falloff")) {
+            if (os::same_text(v.c_str(), "off")) { t.fall_to = 0; continue; }
             float a = 0, b = 0, m = 1;
             if (std::sscanf(v.c_str(), "%f-%f:%f", &a, &b, &m) >= 2 && b > a && a >= 0) {
                 t.fall_from = a; t.fall_to = (std::min)(b, 5000.f); t.fall_min = std::clamp(m, 0.f, 1.f);
@@ -1810,14 +1776,14 @@ void scan()
 bool read_bool(const char* key, bool def)
 {
     char v[16];
-    GetPrivateProfileStringA(g_section, key, def ? "true" : "false", v, sizeof v, g_ini);
-    return _stricmp(v, "true") == 0 || std::strcmp(v, "1") == 0 || _stricmp(v, "on") == 0;
+    os::ini_read(g_section, key, def ? "true" : "false", v, sizeof v, g_ini);
+    return os::same_text(v, "true") || std::strcmp(v, "1") == 0 || os::same_text(v, "on");
 }
 float read_float(const char* key, float def, float lo, float hi)
 {
     char v[32], d[32];
     std::snprintf(d, sizeof d, "%g", def);
-    GetPrivateProfileStringA(g_section, key, d, v, sizeof v, g_ini);
+    os::ini_read(g_section, key, d, v, sizeof v, g_ini);
     const float f = static_cast<float>(std::atof(v));
     return std::isfinite(f) ? std::clamp(f, lo, hi) : def;
 }
@@ -1827,10 +1793,10 @@ void read_tuning()
 {
     char v[512];
     apply_style(true);
-    GetPrivateProfileStringA(g_section, "Tuning", kModeKeys[ModeWeapon], v, sizeof v, g_ini);
-    for (int m = 0; m < 3; ++m) if (_stricmp(v, kModeKeys[m]) == 0) g_tune.mode = m;
+    os::ini_read(g_section, "Tuning", kModeKeys[ModeWeapon], v, sizeof v, g_ini);
+    for (int m = 0; m < 3; ++m) if (os::same_text(v, kModeKeys[m])) g_tune.mode = m;
     Tune simple{};
-    GetPrivateProfileStringA(g_section, "Simple", "", v, sizeof v, g_ini);
+    os::ini_read(g_section, "Simple", "", v, sizeof v, g_ini);
     if (!parse_tune(v, simple)) {
         for (int k = 0; k < 7; ++k) simple.need[k] = g_cfg.part_thresholds ? g_cfg.part_share[k] : g_cfg.share;
         simple.need[TpTorso] = g_cfg.share;
@@ -1838,11 +1804,11 @@ void read_tuning()
     simple.own = true;
     g_tune.simple = simple;
     for (int t = 0; t < kTypes; ++t) {
-        GetPrivateProfileStringA(g_section, type_key(t).c_str(), "", v, sizeof v, g_ini);
+        os::ini_read(g_section, type_key(t).c_str(), "", v, sizeof v, g_ini);
         parse_tune(v, g_tune.types[t]);
     }
     for (int w = 0; w < kWeaponCount; ++w) {
-        GetPrivateProfileStringA(g_section, weapon_key(w).c_str(), "", v, sizeof v, g_ini);
+        os::ini_read(g_section, weapon_key(w).c_str(), "", v, sizeof v, g_ini);
         parse_tune(v, g_tune.weapons[w]);
     }
 }
@@ -1887,9 +1853,9 @@ void read_config()
             g_cfg.cam_adv[k] = read_bool(key, d.cam_adv[k]);
             std::snprintf(key, sizeof key, "KillCam%sApproach", kKillKinds[k]);
             char v[16];
-            GetPrivateProfileStringA(g_section, key, kApproachKeys[d.cam_approach[k]], v, sizeof v, g_ini);
+            os::ini_read(g_section, key, kApproachKeys[d.cam_approach[k]], v, sizeof v, g_ini);
             g_cfg.cam_approach[k] = d.cam_approach[k];
-            for (int a = 0; a < 4; ++a) if (_stricmp(v, kApproachKeys[a]) == 0) g_cfg.cam_approach[k] = a;
+            for (int a = 0; a < 4; ++a) if (os::same_text(v, kApproachKeys[a])) g_cfg.cam_approach[k] = a;
         }
     }
     g_cfg.full_limbs = read_bool("FullLimbs", true);
@@ -1909,18 +1875,13 @@ void read_config()
     g_setup_done = read_bool("SetupDone", false);
     {
         char v[16];
-        GetPrivateProfileStringA(g_section, "IniChanges", kIniChangesKeys[IniAsk], v, sizeof v, g_ini);
+        os::ini_read(g_section, "IniChanges", kIniChangesKeys[IniAsk], v, sizeof v, g_ini);
         g_cfg.ini_changes = IniAsk;
-        for (int a = 0; a < 3; ++a) if (_stricmp(v, kIniChangesKeys[a]) == 0) g_cfg.ini_changes = a;
+        for (int a = 0; a < 3; ++a) if (os::same_text(v, kIniChangesKeys[a])) g_cfg.ini_changes = a;
     }
 }
 // overkill.ini's last write time, to tell hand edits from Overkill's own saves
-uint64_t ini_stamp()
-{
-    WIN32_FILE_ATTRIBUTE_DATA a{};
-    if (!GetFileAttributesExA(g_ini, GetFileExInfoStandard, &a)) return 0;
-    return (uint64_t(a.ftLastWriteTime.dwHighDateTime) << 32) | a.ftLastWriteTime.dwLowDateTime;
-}
+uint64_t ini_stamp() { return os::file_stamp(g_ini); }
 uint64_t g_ini_seen = 0;   // the stamp after Overkill last read or wrote it
 bool g_ini_pending = false; // edited by hand, not applied yet (IniChanges=Ask)
 // Every setting as ini key and text, through w(key, value).
@@ -1976,7 +1937,7 @@ template <class W> void emit_config(W&& w)
 
 void save_config()
 {
-    emit_config([](const char* k, const char* v) { WritePrivateProfileStringA(g_section, k, v, g_ini); });
+    emit_config([](const char* k, const char* v) { os::ini_write(g_section, k, v, g_ini); });
     if (std::strcmp(g_section, "overkill") == 0) g_ini_seen = ini_stamp();
 }
 using ConfigText = std::vector<std::pair<std::string, std::string>>;
@@ -1994,7 +1955,7 @@ void save_changed(const ConfigText& before)
     bool wrote = false;
     for (size_t i = 0; i < now.size() && i < before.size(); ++i)
         if (now[i].second != before[i].second) {
-            WritePrivateProfileStringA("overkill", now[i].first.c_str(), now[i].second.c_str(), g_ini);
+            os::ini_write("overkill", now[i].first.c_str(), now[i].second.c_str(), g_ini);
             wrote = true;
         }
     if (wrote && !g_ini_pending) g_ini_seen = ini_stamp(); // while edits wait, keep noticing them
@@ -2016,7 +1977,7 @@ bool preset_saved(int slot)
     if (g_preset_known[slot] < 0) {
         char sec[16], v[8];
         std::snprintf(sec, sizeof sec, "preset%d", slot + 1);
-        GetPrivateProfileStringA(sec, "Saved", "", v, sizeof v, g_ini);
+        os::ini_read(sec, "Saved", "", v, sizeof v, g_ini);
         g_preset_known[slot] = v[0] != 0;
     }
     return g_preset_known[slot] == 1;
@@ -2027,7 +1988,7 @@ void save_preset(int slot)
     std::snprintf(sec, sizeof sec, "preset%d", slot + 1);
     g_section = sec;
     save_config();
-    WritePrivateProfileStringA(sec, "Saved", "true", g_ini);
+    os::ini_write(sec, "Saved", "true", g_ini);
     g_section = "overkill";
     g_preset_known[slot] = 1;
     g_ini_seen = ini_stamp();
@@ -2145,9 +2106,7 @@ std::vector<std::pair<int, int>> pending;
 
 const MenuApi* resolve()
 {
-    HMODULE m = GetModuleHandleW(L"vise-menu.asi");
-    if (!m) return nullptr;
-    auto get = reinterpret_cast<const MenuApi*(VISE_CALL*)()>(GetProcAddress(m, "vise_menu_get_ext_v1"));
+    auto get = reinterpret_cast<const MenuApi*(VISE_CALL*)()>(os::menu_getter());
     const MenuApi* a = get ? get() : nullptr;
     return a && a->major == 1 && a->submenu && a->toggle && a->action && a->remove_item && a->set_toggle ? a : nullptr;
 }
@@ -2409,7 +2368,7 @@ void tick()
         const uint64_t st = ini_stamp();
         if (st && st != g_ini_seen) {
             g_ini_seen = st;
-            if (g_cfg.ini_changes == IniAlways) apply_ini_edit();
+            if (g_cfg.ini_changes == IniAlways || (g_cfg.ini_changes == IniAsk && !os::kHasMenu)) apply_ini_edit();
             else if (g_cfg.ini_changes == IniAsk && !g_ini_pending) {
                 g_ini_pending = true;
                 logf(VISE_LOG_INFO, "overkill: overkill.ini was edited; apply it from the Overkill menu page");
@@ -2511,7 +2470,7 @@ void tick()
                 apply_ini_edit();
                 if (row == IniAlwaysApply) g_cfg.ini_changes = IniAlways;
             }
-            WritePrivateProfileStringA("overkill", "IniChanges", kIniChangesKeys[g_cfg.ini_changes], g_ini);
+            os::ini_write("overkill", "IniChanges", kIniChangesKeys[g_cfg.ini_changes], g_ini);
             g_ini_seen = ini_stamp();
             continue; // only the choice is saved: the rest stays as edited
         }
@@ -2542,6 +2501,7 @@ void tick()
 }
 } // namespace menu
 
+#ifdef _WIN32
 // ------------------------------------------------------------------ Kerosene menu
 // Under Kerosene (no vise-menu), the same rows as Kerosene addon pages: every row made once, then its label,
 // visibility and switch kept in step with the VISE rows' text each frame.
@@ -2727,7 +2687,7 @@ void close()
     hook_keys(false);
     if (!g_setup_done) {
         g_setup_done = true;
-        WritePrivateProfileStringA("overkill", "SetupDone", "true", g_ini);
+        os::ini_write("overkill", "SetupDone", "true", g_ini);
         g_ini_seen = ini_stamp();
     }
 }
@@ -2925,6 +2885,13 @@ void tick()
     draw(entries(l));
 }
 } // namespace guide
+#else
+// Kerosene and the ViceHook overlay the guide is drawn with are Windows only.
+namespace guide {
+bool available() { return false; }
+void open() {}
+} // namespace guide
+#endif
 
 // ------------------------------------------------------------------ lifecycle
 
@@ -2935,6 +2902,8 @@ double g_defer_check = -1;
 bool g_own_timer = false;   // this copy lifts the engine's minimum slowed step itself (standalone, or a bundling
                             // host that does not do it)
 double g_timer_retry = 0;
+
+#ifdef _WIN32
 constexpr wchar_t kStandaloneMarker[] = L"OVERKILL_STANDALONE_ACTIVE";
 // Which bundled copy runs when the standalone plugin is absent: the first to claim it (its module address).
 constexpr wchar_t kBundledMarker[] = L"OVERKILL_BUNDLED_ACTIVE";
@@ -2970,6 +2939,19 @@ void release_bundled()
     if (GetEnvironmentVariableW(kBundledMarker, v, 32) > 0 && std::wcscmp(v, mine) == 0)
         SetEnvironmentVariableW(kBundledMarker, nullptr);
 }
+bool standalone_active()
+{
+    wchar_t v[4];
+    return GetEnvironmentVariableW(kStandaloneMarker, v, 4) > 0;
+}
+void mark_standalone(bool on) { SetEnvironmentVariableW(kStandaloneMarker, on ? L"1" : nullptr); }
+#else
+// No other Linux mod builds Overkill in: the one copy always runs.
+bool claim_bundled() { return true; }
+void release_bundled() {}
+bool standalone_active() { return false; }
+void mark_standalone(bool) {}
+#endif
 
 void drop_menu()
 {
@@ -2987,12 +2969,6 @@ void drop_menu()
     menu::presets_page = 0;
     menu::items.fill(0);
     menu::shown.clear();
-}
-
-bool standalone_active()
-{
-    wchar_t v[4];
-    return GetEnvironmentVariableW(kStandaloneMarker, v, 4) > 0;
 }
 
 // The bite, in the copy that is running.
@@ -3090,6 +3066,7 @@ const OverkillGoreV1 g_gore_table{sizeof(OverkillGoreV1), 1, &bite_abi};
 
 } // namespace
 
+#ifdef _WIN32
 // plugins\overkill.ini beside the given module (the .asi that hosts Overkill)
 inline void ini_beside(HMODULE module, char* out, size_t size)
 {
@@ -3099,8 +3076,9 @@ inline void ini_beside(HMODULE module, char* out, size_t size)
     p = p.substr(0, p.find_last_of(L"\\/") + 1) + L"overkill.ini";
     WideCharToMultiByte(CP_ACP, 0, p.c_str(), -1, out, static_cast<int>(size), nullptr, nullptr);
 }
+#endif
 
-// image_base 0: find larp-image-*.dll. Returns false (and logs why) if Overkill cannot run.
+// image_base 0: find the game's image. Returns false (and logs why) if Overkill cannot run.
 // bundled: a plugin that builds this file in. host_owns_timer: that host lifts the engine's minimum slowed step
 // itself, asking kill_cam_running(); otherwise the running copy does it.
 inline bool start(const vise_host_api_v1* host, uintptr_t image_base, const char* ini_path, bool bundled,
@@ -3111,10 +3089,10 @@ inline bool start(const vise_host_api_v1* host, uintptr_t image_base, const char
     g_bundled = bundled;
     std::snprintf(g_ini, sizeof g_ini, "%s", ini_path);
     read_config();
-    if (GetFileAttributesA(g_ini) == INVALID_FILE_ATTRIBUTES) save_config();
+    if (!ini_stamp()) save_config();
     g_ini_seen = ini_stamp();
     const char* who = bundled ? "overkill (bundled)" : "overkill";
-    g_base = image_base ? image_base : find_image_base();
+    g_base = image_base ? image_base : game::find_image_base();
     if (!g_base) {
         logf(VISE_LOG_ERROR, "%s: game image not found; disabled", who);
         return false;
@@ -3123,7 +3101,7 @@ inline bool start(const vise_host_api_v1* host, uintptr_t image_base, const char
         logf(VISE_LOG_ERROR, "%s: game code differs from 1.0.2.1 (dismemberment signatures); disabled", who);
         return false;
     }
-    if (!bundled) SetEnvironmentVariableW(kStandaloneMarker, L"1");
+    if (!bundled) mark_standalone(true);
     g_own_timer = !bundled || !host_owns_timer;
     if (!bundled) fine_time::install();
     g_started = true;
@@ -3175,8 +3153,10 @@ inline void tick(double dt)
     }
     if (g_deferring) return;
     menu::tick();
+#ifdef _WIN32
     kero::sync();
     guide::tick();
+#endif
     if (!g_cfg.enabled || !game::available) { slowmo::stop(); return; }
     slowmo::tick();
     aftermath_tick();
@@ -3184,8 +3164,10 @@ inline void tick(double dt)
     scan();
 }
 
+#ifdef _WIN32
 // Kerosene's addon table (kerosene_addon_init), or NULL when it goes (kerosene_addon_shutdown).
 inline void kerosene_attach(const KeroseneApiV1* api) { kero::attach(api); }
+#endif
 
 // For a host that bundles Overkill and owns the engine's minimum slowed step: true while the kill cam runs,
 // when that minimum should be made tiny so the slowed world moves every frame.
@@ -3197,12 +3179,14 @@ inline void stop()
     slowmo::stop();
     fine_time::remove();
     drop_menu();
+#ifdef _WIN32
     guide::is_open = false;
     guide::hook_keys(false);
     kero::reset();
+#endif
     g_falls.clear();
     g_bleeders.clear();
-    if (g_started && !g_bundled) SetEnvironmentVariableW(kStandaloneMarker, nullptr);
+    if (g_started && !g_bundled) mark_standalone(false);
     if (g_started && g_bundled) release_bundled();
     g_started = false;
 }
@@ -3216,6 +3200,7 @@ inline int64_t bite(const vise::NativeHandle& ped, const vise::NativeHandle& att
                     uint32_t flags = 0)
 {
     if (g_started && !g_deferring) return bite_here(ped, attacker, at, radius, flags);
+#ifdef _WIN32
     const HMODULE self = own_module();
     const HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, GetCurrentProcessId());
     if (snap == INVALID_HANDLE_VALUE) return -1;
@@ -3233,6 +3218,9 @@ inline int64_t bite(const vise::NativeHandle& ped, const vise::NativeHandle& att
     const OverkillHandle p{ped.lo, ped.hi}, a{attacker.lo, attacker.hi};
     const OverkillVec3 w{at.x, at.y, at.z};
     return api->bite(&p, &a, &w, radius, flags);
+#else
+    return -1;
+#endif
 }
 
 } // namespace overkill
@@ -3240,4 +3228,4 @@ inline int64_t bite(const vise::NativeHandle& ped, const vise::NativeHandle& att
 // Put this once, at file scope, in the .cpp of every plugin that builds Overkill in, so other plugins can find
 // the running copy's gore table.
 #define OVERKILL_EXPORT_GORE_API()                                                                                    \
-    extern "C" __declspec(dllexport) const OverkillGoreV1* VISE_CALL overkill_gore_get_v1() { return overkill::gore_table(); }
+    extern "C" VISE_PLUGIN_EXPORT const OverkillGoreV1* VISE_CALL overkill_gore_get_v1() { return overkill::gore_table(); }

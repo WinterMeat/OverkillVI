@@ -1,0 +1,36 @@
+name: PengVIn library
+
+# Adds the Linux library for PengVIn to each release. The release itself does
+# not wait for it: if this fails, only the Linux ZIP is missing.
+on:
+  release:
+    types: [published]
+  # For a release that is already out.
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: The release's tag
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  package:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ inputs.tag || github.event.release.tag_name }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.event.release.tag_name }}
+          persist-credentials: false
+      - name: Build
+        run: sh build.sh "$TAG"
+      - name: Add it to the release
+        run: |
+          cd dist
+          zip -qr "Overkill-$TAG-pengvin.zip" Overkill
+          gh release upload "$TAG" "Overkill-$TAG-pengvin.zip" --clobber --repo "$GITHUB_REPOSITORY"

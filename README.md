@@ -246,7 +246,8 @@ Kill Shot" camera (in the game's settings); lower its frequency if you get both.
 
 - GTA VI **1.0.2.1**, running under VODKA, larp or another emulator with either
   **VISE**, or **Kerosene** (which brings ViceHook). The setup guide needs ViceHook's
-  overlay: Kerosene's own, or the ViceHook bridge that comes with VISE.
+  overlay: Kerosene's own, or the ViceHook bridge that comes with VISE. On Linux it also
+  runs under **PengVIn** (a build with native mods), without VISE or Kerosene.
 - Overkill checks the game code it calls at startup. On any other build it turns
   itself off and logs why, instead of risking a crash.
 - Don't run it together with GoreVI: both switch on the same parts of the game's
@@ -270,6 +271,16 @@ The log (`vise.log` under VISE, `ViceHook.log` under Kerosene) should contain:
 ```text
 overkill 1.3.0: dismemberment signatures verified; tuning=ByWeapon kill_cam=1 dying=1
 ```
+
+### PengVIn (Linux)
+
+1. Unpack `Overkill-<version>-pengvin.zip` from the release into PengVIn's mods folder.
+   When updating, keep your existing `overkill.ini`.
+2. Turn **Overkill VI** on in the launcher's Mods page: PengVIn starts new mods off.
+
+There is no in-game menu or setup guide: change the settings in `overkill.ini` in the mod's folder. Edits
+apply as soon as the file is saved, unless `IniChanges=Off`. The messages that go to
+`vise.log` on Windows are in `.pengvin/logs/` in the mods folder.
 
 ## Updating from Quicksilver
 
@@ -372,6 +383,11 @@ You need Visual Studio 2022 with the C++ x64 tools. Run `build.bat`; it produces
 `overkill.asi`. All of Overkill's logic is in `overkill_core.hpp`, which
 `overkill.cpp` wraps as a VISE plugin, a ViceHook script and a Kerosene addon. The VISE
 SDK headers and Overkill's own declarations of the Kerosene addon ABI are in `include/`.
+
+For Linux, run `./build.sh` (GCC or Clang with C++20); it puts the folder to install in
+`dist/Overkill`. `.github/workflows/pengvin.yml` does the same for each published release and
+adds the ZIP to it. `overkill_pengvin.cpp` runs the same core on PengVIn's mod interface, and
+`overkill_os.hpp` and `overkill_linux.hpp` hold what differs between the systems.
 
 ## Credits
 
