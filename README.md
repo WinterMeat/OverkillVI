@@ -274,7 +274,7 @@ overkill 1.3.0: dismemberment signatures verified; tuning=ByWeapon kill_cam=1 dy
 
 ### PengVIn (Linux)
 
-1. Build it (see [Build](#build)), then copy `dist/Overkill` into PengVIn's mods folder.
+1. Unpack `Overkill-<version>-pengvin.zip` from the release into PengVIn's mods folder.
    When updating, keep your existing `overkill.ini`.
 2. Turn **Overkill VI** on in the launcher's Mods page: PengVIn starts new mods off.
 
@@ -385,7 +385,8 @@ You need Visual Studio 2022 with the C++ x64 tools. Run `build.bat`; it produces
 SDK headers and Overkill's own declarations of the Kerosene addon ABI are in `include/`.
 
 For Linux, run `./build.sh` (GCC or Clang with C++20); it puts the folder to install in
-`dist/Overkill`. `overkill_pengvin.cpp` runs the same core on PengVIn's mod interface, and
+`dist/Overkill`. `.github/workflows/pengvin.yml` does the same for each published release and
+adds the ZIP to it. `overkill_pengvin.cpp` runs the same core on PengVIn's mod interface, and
 `overkill_os.hpp` and `overkill_linux.hpp` hold what differs between the systems.
 
 ## Credits
