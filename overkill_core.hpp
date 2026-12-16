@@ -28,6 +28,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <initializer_list>
 #include <mutex>
 #include <string>
 #include <utility>
@@ -40,7 +41,7 @@
 
 namespace overkill {
 
-inline constexpr const char* kVersion = "0.5.0";
+inline constexpr const char* kVersion = "0.6.0";
 
 namespace {
 
@@ -51,10 +52,15 @@ vise::game::NativeInvoker g_inv;
 uintptr_t g_base = 0;
 double g_time = 0;
 char g_ini[MAX_PATH * 2] = {};
+const char* g_section = "overkill"; // ini section read and written: the live settings, or a preset
 
 // kill cam kinds, in Config::cam_on / cam_chance order (ini keys KillCam<Kind> and KillCam<Kind>Chance)
 enum KillKind { KillDriving, KillHeadshot, KillGunshot, KillExplosion, KillBleedOut };
 constexpr const char* kKillKinds[5] = {"Driving", "Headshot", "Gunshot", "Explosion", "BleedOut"};
+// How the advanced kill cam gets from your view to the victim. Kills past kAlwaysZoomFrom always zoom.
+enum Approach { ApproachAuto, ApproachFly, ApproachZoom, ApproachCut };
+constexpr const char* kApproachKeys[4] = {"Auto", "Fly", "Zoom", "Cut"};
+constexpr float kAlwaysZoomFrom = 200.f;
 constexpr const char* kKillNames[5] = {"driving", "headshot", "gunshot", "explosion", "bleed-out"};
 
 struct Config {
@@ -84,11 +90,43 @@ struct Config {
     float cam_seconds[5] = {1.5f, 1.5f, 1.5f, 1.5f, 1.5f}; // how long it lingers, per kind
     // advanced kill cam: time freezes at the kill, the camera flies to the victim, then it plays in slow motion
     bool cam_adv[5] = {false, true, false, false, false};
+    float adv_long_from = 100.f; // m; past this (0 = never) time stays frozen while the view zooms to them and their area loads
+    int cam_approach[5] = {ApproachAuto, ApproachAuto, ApproachAuto, ApproachAuto, ApproachAuto}; // per kind
+    float adv_long_hold = .45f;  // seconds that zoom-and-load hold lasts at adv_long_from (longer shots: up to twice)
+    float adv_freeze = .8f;      // seconds frozen on the close-up after a long shot, before the slow motion
+    float adv_fly_speed = 1.f;   // how fast the camera flies in (1 = normal)
     bool full_limbs = true;     // gunshots remove the piece they hit (game's own path, mask unlocked)
     bool post_mortem = true;    // allow cuts long after death
     float bullet_chance = 75.f; // gunshot dismemberment chance, %; 0 = the game's own roll
+    // Per body part: the share of max health one hit must remove to take that piece off. While on, the game's
+    // own bullet gore roll is held at (almost) never, so bullets also cut only when the part's threshold is met.
+    bool part_thresholds = true;
+    float part_share[7] = {.50f, .10f, .20f, .35f, .10f, .20f, .35f}; // PartKind order
     bool log = false;
+    int ini_changes = 0;        // when overkill.ini is edited by hand while the game runs: IniChanges order
 } g_cfg;
+enum IniChanges { IniAsk, IniAlways, IniOff };
+constexpr const char* kIniChangesKeys[3] = {"Ask", "Always", "Off"};
+
+enum PartKind { PartHead, PartHand, PartForearm, PartUpperArm, PartFoot, PartCalf, PartThigh };
+constexpr const char* kPartKeys[7] = {"Head", "Hand", "Forearm", "UpperArm", "Foot", "Calf", "Thigh"};
+// Which threshold a limb uses, or -1 (torso, unknown): those use HealthShare.
+inline int part_kind(int limb)
+{
+    switch (limb) {
+    case 0: return PartHead;
+    case 3: case 6: return PartHand;
+    case 4: case 7: return PartForearm;
+    case 5: case 8: return PartUpperArm;
+    case 9: case 12: return PartFoot;
+    case 10: case 13: return PartCalf;
+    case 11: case 14: return PartThigh;
+    default: return -1;
+    }
+}
+// The game's bullet gore roll Overkill asks for: the GunshotChance, or (nearly) never while per-part thresholds
+// decide (0 would mean "leave the game's own roll", so a tiny chance stands for never).
+inline float bullet_roll() { return g_cfg.part_thresholds ? .0001f : g_cfg.bullet_chance; }
 
 void logf(vise_log_level_t level, const char* fmt, ...)
 {
@@ -470,6 +508,92 @@ struct Rng {
 // A nearby kill slows the game briefly, then eases back to normal speed. Only when the game is running at
 // normal speed (a time-control mod's slow world, time stop or anything else changing game speed wins), and it stops
 // at once, without touching the speed, if someone else changes it meanwhile.
+// While the game is slowed it never takes a step shorter than 1/30 s: it saves up slowed time and moves the
+// world in 1/30 s jumps, a few times a second, so slow motion is choppy and a near-freeze barely freezes.
+// The two loads of that minimum in the engine timer are pointed at our own value, made tiny during the kill
+// cam (as Quicksilver does for its slow world). Standalone only: bundled, the host plugin owns these sites
+// and asks kill_cam_running() instead.
+namespace fine_time {
+constexpr uintptr_t kMinRva = 0x06847660;                  // the engine's minimum slowed step (1/30 s)
+constexpr uintptr_t kSites[2] = {0x0222607D, 0x0222609C};  // vmovss xmm1|xmm3, [rip -> kMinRva]
+constexpr uint8_t kRegs[2] = {0x0D, 0x1D};
+float* value = nullptr;
+float original = 1.f / 30.f;
+uint8_t saved[2][8]{};
+bool ready = false, fine = false;
+bool write(uintptr_t at, const uint8_t* bytes)
+{
+    DWORD old = 0;
+    if (!VirtualProtect(reinterpret_cast<void*>(at), 8, PAGE_EXECUTE_READWRITE, &old)) return false;
+    std::memcpy(reinterpret_cast<void*>(at), bytes, 8);
+    VirtualProtect(reinterpret_cast<void*>(at), 8, old, &old);
+    FlushInstructionCache(GetCurrentProcess(), reinterpret_cast<void*>(at), 8);
+    return true;
+}
+void* alloc_near(uintptr_t site)
+{
+    for (uintptr_t delta = 0x10000; delta < 0x70000000ull; delta += 0x100000)
+        for (int sign = 1; sign >= -1; sign -= 2) {
+            const uintptr_t hint = ((sign > 0) ? site + delta : site - delta) & ~uintptr_t(0xFFFF);
+            void* mem = VirtualAlloc(reinterpret_cast<void*>(hint), 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+            if (!mem) continue;
+            const auto d = reinterpret_cast<intptr_t>(mem) - static_cast<intptr_t>(site);
+            if (d > INT32_MIN / 2 && d < INT32_MAX / 2) return mem;
+            VirtualFree(mem, 0, MEM_RELEASE);
+        }
+    return nullptr;
+}
+void install()
+{
+    if (ready || !g_base) return;
+    float v = 0;
+    if (!rd(g_base + kMinRva, v) || !std::isfinite(v) || v <= 0 || v > .1f) return;
+    original = v;
+    uint8_t expect[2][8];
+    for (int i = 0; i < 2; ++i) {
+        const uintptr_t site = g_base + kSites[i];
+        const int32_t disp = int32_t(intptr_t(g_base + kMinRva) - intptr_t(site + 8));
+        const uint8_t e[8] = {0xC5, 0xFA, 0x10, kRegs[i], 0, 0, 0, 0};
+        std::memcpy(expect[i], e, 8);
+        std::memcpy(expect[i] + 4, &disp, 4);
+        if (std::memcmp(reinterpret_cast<const void*>(site), expect[i], 8) != 0) {
+            logf(VISE_LOG_WARN, "overkill: timer step site differs (another mod owns it?); kill cam slow motion stays choppy");
+            return;
+        }
+    }
+    value = static_cast<float*>(alloc_near(g_base + kSites[0]));
+    if (!value) return;
+    *value = original;
+    for (int i = 0; i < 2; ++i) {
+        const uintptr_t site = g_base + kSites[i];
+        std::memcpy(saved[i], expect[i], 8);
+        uint8_t code[8];
+        std::memcpy(code, expect[i], 8);
+        const int32_t disp = int32_t(intptr_t(value) - intptr_t(site + 8));
+        std::memcpy(code + 4, &disp, 4);
+        if (!write(site, code)) {
+            if (i == 1) write(g_base + kSites[0], saved[0]);
+            return;
+        }
+    }
+    ready = true;
+    if (g_cfg.log) logf(VISE_LOG_INFO, "overkill: smooth slow motion ready (game minimum step %.4f s)", original);
+}
+void set(bool on)
+{
+    if (!ready || on == fine) return;
+    fine = on;
+    *value = on ? 1e-9f : original;
+}
+void remove()
+{
+    if (!ready) return;
+    *value = original;
+    for (int i = 0; i < 2; ++i) write(g_base + kSites[i], saved[i]);
+    ready = fine = false; // the value page is kept: a game thread may still be reading it
+}
+} // namespace fine_time
+
 namespace slowmo {
 constexpr uintptr_t scale_rva = 0x06DF5B80;      // the game's current time scale (float)
 constexpr uintptr_t scale_lock_rva = 0x098F8278; // SET_TIME_SCALE's lock byte (as Quicksilver clears it)
@@ -481,9 +605,12 @@ uint32_t rng = 0x5EED1234u;
 // kill cam
 constexpr uint64_t POINT_CAM_AT_ENTITY = 0xF8B2C59E03D79819ull; // (cam, entity, Vec3 offset, bool), 1.0.2.1 handler
 constexpr uint64_t SET_CAM_ACTIVE_WITH_INTERP = 0x783E537074EA51D6ull; // (to, from, ms, ease pos, ease rot)
+constexpr uint64_t SET_HD_AREA = 0x05CA34B247746FA5ull;   // (Vec3 pos, float radius), 1.0.2.1 handler
+constexpr uint64_t CLEAR_HD_AREA = 0xB1AD8D7227C4DDBCull;
 constexpr uint64_t IS_CAM_INTERPOLATING = 0x55E842D4A87070E3ull; // (cam) -> bool
 constexpr uint64_t HAS_DAMAGED_BY_ENTITY = 0xEEBC537984918413ull; // (entity, entity, bool, bool) -> bool
-int32_t cam = 0, cam_end = 0;
+int32_t cam = 0, cam_mid = 0, cam_end = 0, cam_zoom = 0;
+bool focused = false; // a high-detail area set round a far victim
 bool cam_checked = false;
 // advanced kill cam: frozen while the camera flies from your view to the victim, then slow motion
 constexpr float kFreezeScale = .01f; // as near a stop as the game takes through SET_TIME_SCALE
@@ -509,9 +636,13 @@ void set_scale(float v)
 void release_cam()
 {
     adv = false;
+    if (focused) {
+        g_inv.invoke_void(CLEAR_HD_AREA); // drop the extra high-detail area round the victim
+        focused = false;
+    }
     vise::game::Camera c(g_inv);
-    if (cam || cam_end) c.render_script_cams(false, true, 300, true, false, 0);
-    for (int32_t* k : {&cam, &cam_end}) {
+    if (cam || cam_zoom || cam_mid || cam_end) c.render_script_cams(false, true, 300, true, false, 0);
+    for (int32_t* k : {&cam, &cam_zoom, &cam_mid, &cam_end}) {
         if (!*k) continue;
         c.set_active(*k, false);
         c.destroy_cam(*k, false);
@@ -549,15 +680,36 @@ void start_cam(const vise::NativeHandle& victim, const vise::Vec3& at, const vis
     cam_checked = false;
 }
 inline float smooth(float k) { k = k < 0 ? 0 : k > 1 ? 1 : k; return k * k * (3.f - 2.f * k); }
-// Advanced: one camera starting exactly where your view is, moved every frame (real time, so it flies while
-// the world is frozen) to a close shot of the victim's head, then a slow drift round them as they fall.
-bool start_adv(const vise::NativeHandle& victim, const vise::Vec3& at)
+// Advanced: three cameras, and the game's own camera blends between them every rendered frame. (Moving a
+// camera from the script tick looked choppy: while the game is slowed, script ticks come only about four
+// times a second.) Your view -> close-up of the head (while frozen) -> a slow drift back round them.
+bool adv_drift = false, adv_flying = false, adv_cut = false;
+double adv_logged = 0, load_for = 0;
+// Long shots: the game has to load the victim's area in full detail before the camera gets there, or it
+// hitches and video memory jumps. The approach (per kind of kill) picks how the camera gets there:
+//   Auto: fly; past the long-shot distance, first zoom down the line of fire while their area loads, then fly.
+//   Fly: fly from your view.  Zoom: zoom while their area loads, then cut.  Cut: straight to the close-up.
+// Past kAlwaysZoomFrom it always zooms and cuts, so only the one place has to load.
+bool start_adv(const vise::NativeHandle& victim, const vise::Vec3& at, int kill)
 {
     vise::game::Camera c(g_inv);
-    fly_from = c.coords();
-    fov_from = c.fov();
-    if (!(fov_from > 5.f && fov_from < 130.f)) fov_from = 50.f;
+    // start exactly where the screen is looking from, at its zoom (through a scope: the scope's zoom)
+    fly_from = g_inv.call<vise::Vec3>(vise::natives::CAMERA::GET_FINAL_RENDERED_CAM_COORD);
+    fov_from = g_inv.call<float>(vise::natives::CAMERA::GET_FINAL_RENDERED_CAM_FOV);
+    if (!(fov_from > .5f && fov_from < 130.f)) { fly_from = c.coords(); fov_from = c.fov(); }
+    if (!(fov_from > .5f && fov_from < 130.f)) fov_from = 50.f;
     if (!bone_position(victim, joaat32("SKEL_Head"), adv_head)) adv_head = vise::Vec3{at.x, at.y, at.z + .6f};
+    {
+        // Aiming down a scope the view sits inside the rifle: a camera there shows the inside of the scope
+        // (black, then a ring). Start a little way out in front of it, along the line to them, instead.
+        const bool scoped = g_inv.call<bool>(vise::natives::CAMERA::IS_FIRST_PERSON_AIM_CAM_ACTIVE) || fov_from < 25.f;
+        const float ex = adv_head.x - fly_from.x, ey = adv_head.y - fly_from.y, ez = adv_head.z - fly_from.z;
+        const float d = std::sqrt(ex * ex + ey * ey + ez * ez);
+        if (scoped && d > 3.f) {
+            const float k = 1.2f / d;
+            fly_from = vise::Vec3{fly_from.x + ex * k, fly_from.y + ey * k, fly_from.z + ez * k};
+        }
+    }
     adv_lift = adv_head.z - at.z;
     float dx = fly_from.x - adv_head.x, dy = fly_from.y - adv_head.y;
     const float len = std::sqrt(dx * dx + dy * dy);
@@ -566,47 +718,92 @@ bool start_adv(const vise::NativeHandle& victim, const vise::Vec3& at)
     adv_side = (rng >> 31) ? 1.f : -1.f;
     adv_angle = std::atan2(dy, dx) + adv_side * .45f; // from your side, a little off the line of fire
     fly_to = vise::Vec3{adv_head.x + std::cos(adv_angle) * 1.6f, adv_head.y + std::sin(adv_angle) * 1.6f, adv_head.z + .12f};
+    // where the drift ends: further round, a little back and above, looking down at where they fall
+    const float a2 = adv_angle - adv_side * .6f;
+    const vise::Vec3 drift_to{at.x + std::cos(a2) * 2.3f, at.y + std::sin(a2) * 2.3f, at.z + 1.1f};
     // longer flights for longer shots: .7 s up close, up to 1.6 s from far off
-    fly_for = (std::min)(1.6, .7 + double(len) / 250.0);
-    frozen_for = fly_for + .3; // a beat on the close-up before it moves again
+    fly_for = (std::min)(1.6, .7 + double(len) / 250.0) / g_cfg.adv_fly_speed;
+    const bool long_shot = (g_cfg.adv_long_from > 0 && len > g_cfg.adv_long_from) || len > kAlwaysZoomFrom;
+    const int approach = len > kAlwaysZoomFrom ? ApproachZoom : g_cfg.cam_approach[kill];
+    const bool zoom = approach == ApproachZoom || (approach == ApproachAuto && long_shot);
+    adv_cut = approach == ApproachZoom || approach == ApproachCut;
+    load_for = 0;
+    if (long_shot) {
+        // an extra high-detail area round them; loading stays centred on you, so your surroundings keep their
+        // detail (moving the loading focus there made everything round you go rough for a moment)
+        g_inv.invoke_void(SET_HD_AREA, adv_head, 60.f);
+        focused = true;
+    }
+    if (zoom) {
+        // time stays stopped while it loads, zoomed in on them (below): .45 s (by default), up to twice that
+        // for the longest shots. Short, and the zoom starts at once, so it reads as part of the shot.
+        const double base = g_cfg.adv_long_hold;
+        const double past = g_cfg.adv_long_from > 0 && len > g_cfg.adv_long_from ? double(len - g_cfg.adv_long_from) : 0.0;
+        load_for = (std::min)(2.0 * base, base + past / 450.0);
+    }
+    // then a beat on the close-up before it moves again; longer after a long shot, so the last of their
+    // area finishes loading while everything is still stopped
+    frozen_for = load_for + (adv_cut ? 0.0 : fly_for) + (long_shot ? double(g_cfg.adv_freeze) : .3);
+    if (g_cfg.log)
+        logf(VISE_LOG_INFO, "overkill: advanced kill cam %.0f m: %s%s", len, zoom ? "zoom, then " : "", adv_cut ? "cut" : "fly");
     const uint32_t kind = vise::game::joaat32("DEFAULT_SCRIPTED_CAMERA");
     cam = c.create_camera_with_params(kind, fly_from, vise::Vec3{0, 0, 0}, fov_from, true, 2);
-    if (!cam) {
+    cam_mid = c.create_camera_with_params(kind, fly_to, vise::Vec3{0, 0, 0}, 38.f, false, 2);
+    cam_end = c.create_camera_with_params(kind, drift_to, vise::Vec3{0, 0, 0}, 42.f, false, 2);
+    if (!cam || !cam_mid || !cam_end) {
         if (g_cfg.log) logf(VISE_LOG_WARN, "overkill: advanced kill cam could not be created");
+        release_cam();
         return false;
     }
     adv_victim = victim;
     g_inv.invoke_void(POINT_CAM_AT_ENTITY, cam, victim, vise::Vec3{0, 0, adv_lift}, true);
+    g_inv.invoke_void(POINT_CAM_AT_ENTITY, cam_mid, victim, vise::Vec3{0, 0, adv_lift}, true);
+    g_inv.invoke_void(POINT_CAM_AT_ENTITY, cam_end, victim, vise::Vec3{0, 0, .3f}, true);
     c.render_script_cams(true, false, 0, true, false, 0);
+    if (load_for > 0) {
+        // While their area loads, zoom down the line of fire to them like a scope. The game picks a ped's
+        // high-detail model by distance from the camera scaled by its zoom, so this close framing makes it start
+        // loading theirs now, not only once the camera reaches them (it used to arrive a second too early and
+        // show the rough model through the whole close-up).
+        const float zoom = (std::clamp)(2.f * std::atan(2.5f / len) * 57.2958f, 1.5f, 12.f);
+        cam_zoom = c.create_camera_with_params(kind, fly_from, vise::Vec3{0, 0, 0}, zoom, false, 2);
+        if (cam_zoom) {
+            g_inv.invoke_void(POINT_CAM_AT_ENTITY, cam_zoom, victim, vise::Vec3{0, 0, adv_lift}, true);
+            g_inv.invoke_void(SET_CAM_ACTIVE_WITH_INTERP, cam_zoom, cam, int32_t(load_for * .6 * 1000.0),
+                              int32_t(1), int32_t(1));
+        }
+    }
     adv = true;
+    adv_flying = false;
+    adv_drift = false;
+    adv_logged = 0;
     return true;
 }
 void move_adv()
 {
-    if (!adv || !cam) return;
-    vise::game::Camera c(g_inv);
+    if (!adv || !cam_end) return;
     const double t = g_time - started;
-    vise::Vec3 pos;
-    float fov;
-    float aim = adv_lift;
-    if (t < fly_for) {
-        const float k = smooth(float(t / fly_for));
-        pos = vise::Vec3{fly_from.x + (fly_to.x - fly_from.x) * k, fly_from.y + (fly_to.y - fly_from.y) * k,
-                         fly_from.z + (fly_to.z - fly_from.z) * k};
-        fov = fov_from + (38.f - fov_from) * k;
-    } else {
-        // after the freeze: drift round them and ease back, following them down as they fall
-        const float u = t < frozen_for ? 0.f : smooth(float((t - frozen_for) / (std::max)(.3f, hold)));
-        const auto now = g_inv.call<vise::Vec3>(vise::natives::ENTITY::GET_ENTITY_COORDS, adv_victim, true);
-        const float a = adv_angle - adv_side * .6f * u, r = 1.6f + .9f * u;
-        const float lift = adv_lift + (.35f - adv_lift) * u; // from the head down towards the body
-        aim = lift;
-        pos = vise::Vec3{now.x + std::cos(a) * r, now.y + std::sin(a) * r, now.z + lift + .12f + .25f * u};
-        fov = 38.f + 4.f * u;
+    if (g_cfg.log && t >= adv_logged) {
+        // how far the blend has got (the game runs it; this shows whether it keeps going while frozen)
+        adv_logged = t + .25;
+        const auto at = g_inv.call<vise::Vec3>(vise::natives::CAMERA::GET_FINAL_RENDERED_CAM_COORD);
+        const float tx = fly_to.x - fly_from.x, ty = fly_to.y - fly_from.y, tz = fly_to.z - fly_from.z;
+        const float d2 = tx * tx + ty * ty + tz * tz;
+        const float k = d2 > 1e-4f ? ((at.x - fly_from.x) * tx + (at.y - fly_from.y) * ty + (at.z - fly_from.z) * tz) / d2 : 1.f;
+        logf(VISE_LOG_INFO, "overkill: advanced kill cam t=%.2fs fly %.0f%% (%s)", t, k * 100.f, adv_drift ? "drift" : "frozen");
     }
-    c.set_coord(cam, pos, true);
-    c.set_fov(cam, fov);
-    g_inv.invoke_void(POINT_CAM_AT_ENTITY, cam, adv_victim, vise::Vec3{0, 0, aim}, true);
+    if (!adv_flying && t >= load_for) {
+        // loaded (or close): fly in, or cut straight there for very long shots
+        adv_flying = true;
+        g_inv.invoke_void(SET_CAM_ACTIVE_WITH_INTERP, cam_mid, cam_zoom ? cam_zoom : cam, int32_t(adv_cut ? 0 : fly_for * 1000.0),
+                          int32_t(1), int32_t(1));
+        if (g_cfg.log && load_for > 0)
+            logf(VISE_LOG_INFO, "overkill: zoomed while their area loaded for %.2fs, then %s", load_for, adv_cut ? "cut" : "fly");
+    }
+    if (!adv_drift && t >= frozen_for) {
+        adv_drift = true;
+        g_inv.invoke_void(SET_CAM_ACTIVE_WITH_INTERP, cam_end, cam_mid, int32_t((std::max)(.5f, hold) * 1000.f), int32_t(1), int32_t(1));
+    }
 }
 void move_cam()
 {
@@ -659,7 +856,7 @@ void on_kill(const vise::NativeHandle& victim, const vise::NativeHandle& player,
     started = g_time;
     hold = (std::max)(g_cfg.slowmo_seconds, g_cfg.cam_seconds[kind]);
     frozen_for = 0;
-    if (g_cfg.cam_adv[kind] && start_adv(victim, a)) {
+    if (g_cfg.cam_adv[kind] && start_adv(victim, a, kind)) {
         set_scale(kFreezeScale);
     } else {
         set_scale(g_cfg.slowmo_speed);
@@ -676,6 +873,7 @@ void end()
 }
 void tick()
 {
+    fine_time::set(active);
     const auto player = vise::game::Player::local(g_inv).ped_handle();
     if (player.valid() && g_inv.call<bool>(vise::natives::PED::IS_PED_SHOOTING, player)) last_shot = g_time;
     if (!active) return;
@@ -701,6 +899,7 @@ void stop()
     release_cam();
     if (active) set_scale(1.f);
     active = false;
+    fine_time::set(false);
 }
 } // namespace slowmo
 
@@ -954,7 +1153,10 @@ void scan()
         t.health = now;
         if (t.max_health <= 0) t.max_health = (std::max)(now, 1);
 
-        if (drop <= 0 || drop < g_cfg.share * t.max_health) continue;
+        // the lowest threshold anything could use; the hit part's own threshold is checked once it is known
+        float lowest = g_cfg.share;
+        if (g_cfg.part_thresholds) for (float v : g_cfg.part_share) lowest = (std::min)(lowest, v);
+        if (drop <= 0 || drop < lowest * t.max_health) continue;
 
         // find out what did it
         int cause = 0;
@@ -976,6 +1178,15 @@ void scan()
         //  - anything else: nothing
         uint32_t raw_bone = 0;
         const BonePart* part = hit_part(h, raw_bone);
+        // per-part threshold (hands come off easier than whole arms); torso and unknown parts use HealthShare
+        const int pk = part ? part_kind(part->limb) : -1;
+        const float need = (g_cfg.part_thresholds && pk >= 0) ? g_cfg.part_share[pk] : g_cfg.share;
+        if (drop < need * t.max_health) {
+            if (g_cfg.log)
+                logf(VISE_LOG_INFO, "overkill: %s took %d of %d health on the %s -> below its %.0f%% threshold",
+                     cause_name(cause), drop, t.max_health, part ? part->name : "unknown part", need * 100.f);
+            continue;
+        }
         uint64_t limbs = 0;
         const char* what = "nothing";
         const bool direct_blast = cause == 1 &&
@@ -1022,14 +1233,14 @@ void scan()
 bool read_bool(const char* key, bool def)
 {
     char v[16];
-    GetPrivateProfileStringA("overkill", key, def ? "true" : "false", v, sizeof v, g_ini);
+    GetPrivateProfileStringA(g_section, key, def ? "true" : "false", v, sizeof v, g_ini);
     return _stricmp(v, "true") == 0 || std::strcmp(v, "1") == 0 || _stricmp(v, "on") == 0;
 }
 float read_float(const char* key, float def, float lo, float hi)
 {
     char v[32], d[32];
     std::snprintf(d, sizeof d, "%g", def);
-    GetPrivateProfileStringA("overkill", key, d, v, sizeof v, g_ini);
+    GetPrivateProfileStringA(g_section, key, d, v, sizeof v, g_ini);
     const float f = static_cast<float>(std::atof(v));
     return std::isfinite(f) ? std::clamp(f, lo, hi) : def;
 }
@@ -1055,6 +1266,10 @@ void read_config()
     g_cfg.kill_cam = read_bool("KillCam", true);
     g_cfg.killcam_range = read_float("KillCamRange", 60.f, 10.f, 2000.f);
     g_cfg.killcam_seconds = read_float("KillCamSeconds", 1.5f, .3f, 6.f);
+    g_cfg.adv_long_from = read_float("KillCamLongShotDistance", 100.f, 0.f, 2000.f);
+    g_cfg.adv_long_hold = read_float("KillCamLongShotHold", .45f, .1f, 2.f);
+    g_cfg.adv_freeze = read_float("KillCamCloseUpFreeze", .8f, .1f, 3.f);
+    g_cfg.adv_fly_speed = read_float("KillCamFlySpeed", 1.f, .25f, 4.f);
     {
         const Config d{};
         for (int k = 0; k < 5; ++k) {
@@ -1067,16 +1282,45 @@ void read_config()
             g_cfg.cam_seconds[k] = read_float(key, g_cfg.killcam_seconds, .3f, 6.f);
             std::snprintf(key, sizeof key, "KillCam%sAdvanced", kKillKinds[k]);
             g_cfg.cam_adv[k] = read_bool(key, d.cam_adv[k]);
+            std::snprintf(key, sizeof key, "KillCam%sApproach", kKillKinds[k]);
+            char v[16];
+            GetPrivateProfileStringA(g_section, key, kApproachKeys[d.cam_approach[k]], v, sizeof v, g_ini);
+            g_cfg.cam_approach[k] = d.cam_approach[k];
+            for (int a = 0; a < 4; ++a) if (_stricmp(v, kApproachKeys[a]) == 0) g_cfg.cam_approach[k] = a;
         }
     }
     g_cfg.full_limbs = read_bool("FullLimbs", true);
     g_cfg.post_mortem = read_bool("PostMortem", true);
     g_cfg.bullet_chance = read_float("GunshotChance", 75.f, 0.f, 100.f);
+    g_cfg.part_thresholds = read_bool("PartThresholds", true);
+    {
+        const Config d{};
+        for (int k = 0; k < 7; ++k) {
+            char key[32];
+            std::snprintf(key, sizeof key, "Cut%s", kPartKeys[k]);
+            g_cfg.part_share[k] = read_float(key, d.part_share[k], .01f, 1.f);
+        }
+    }
     g_cfg.log = read_bool("Logging", false);
+    {
+        char v[16];
+        GetPrivateProfileStringA(g_section, "IniChanges", kIniChangesKeys[IniAsk], v, sizeof v, g_ini);
+        g_cfg.ini_changes = IniAsk;
+        for (int a = 0; a < 3; ++a) if (_stricmp(v, kIniChangesKeys[a]) == 0) g_cfg.ini_changes = a;
+    }
 }
-void save_config()
+// overkill.ini's last write time, to tell hand edits from Overkill's own saves
+uint64_t ini_stamp()
 {
-    auto w = [](const char* k, const char* v) { WritePrivateProfileStringA("overkill", k, v, g_ini); };
+    WIN32_FILE_ATTRIBUTE_DATA a{};
+    if (!GetFileAttributesExA(g_ini, GetFileExInfoStandard, &a)) return 0;
+    return (uint64_t(a.ftLastWriteTime.dwHighDateTime) << 32) | a.ftLastWriteTime.dwLowDateTime;
+}
+uint64_t g_ini_seen = 0;   // the stamp after Overkill last read or wrote it
+bool g_ini_pending = false; // edited by hand, not applied yet (IniChanges=Ask)
+// Every setting as ini key and text, through w(key, value).
+template <class W> void emit_config(W&& w)
+{
     auto f = [&](const char* k, float v) { char b[32]; std::snprintf(b, sizeof b, "%.2f", v); w(k, b); };
     w("Enabled", g_cfg.enabled ? "true" : "false");
     w("Explosions", g_cfg.explosions ? "true" : "false");
@@ -1098,6 +1342,10 @@ void save_config()
     w("KillCam", g_cfg.kill_cam ? "true" : "false");
     f("KillCamRange", g_cfg.killcam_range);
     f("KillCamSeconds", g_cfg.killcam_seconds);
+    f("KillCamLongShotDistance", g_cfg.adv_long_from);
+    f("KillCamLongShotHold", g_cfg.adv_long_hold);
+    f("KillCamCloseUpFreeze", g_cfg.adv_freeze);
+    f("KillCamFlySpeed", g_cfg.adv_fly_speed);
     for (int k = 0; k < 5; ++k) {
         char key[48];
         std::snprintf(key, sizeof key, "KillCam%s", kKillKinds[k]);
@@ -1108,11 +1356,92 @@ void save_config()
         f(key, g_cfg.cam_seconds[k]);
         std::snprintf(key, sizeof key, "KillCam%sAdvanced", kKillKinds[k]);
         w(key, g_cfg.cam_adv[k] ? "true" : "false");
+        std::snprintf(key, sizeof key, "KillCam%sApproach", kKillKinds[k]);
+        w(key, kApproachKeys[g_cfg.cam_approach[k]]);
     }
     w("FullLimbs", g_cfg.full_limbs ? "true" : "false");
     w("PostMortem", g_cfg.post_mortem ? "true" : "false");
     f("GunshotChance", g_cfg.bullet_chance);
+    w("PartThresholds", g_cfg.part_thresholds ? "true" : "false");
+    for (int k = 0; k < 7; ++k) {
+        char key[32];
+        std::snprintf(key, sizeof key, "Cut%s", kPartKeys[k]);
+        f(key, g_cfg.part_share[k]);
+    }
     w("Logging", g_cfg.log ? "true" : "false");
+    w("IniChanges", kIniChangesKeys[g_cfg.ini_changes]);
+}
+void save_config()
+{
+    emit_config([](const char* k, const char* v) { WritePrivateProfileStringA(g_section, k, v, g_ini); });
+    if (std::strcmp(g_section, "overkill") == 0) g_ini_seen = ini_stamp();
+}
+using ConfigText = std::vector<std::pair<std::string, std::string>>;
+ConfigText config_text()
+{
+    ConfigText out;
+    emit_config([&](const char* k, const char* v) { out.emplace_back(k, v); });
+    return out;
+}
+// Write only the settings that differ from before: a menu change then never overwrites hand edits to other
+// keys that are waiting to be applied.
+void save_changed(const ConfigText& before)
+{
+    const ConfigText now = config_text();
+    bool wrote = false;
+    for (size_t i = 0; i < now.size() && i < before.size(); ++i)
+        if (now[i].second != before[i].second) {
+            WritePrivateProfileStringA("overkill", now[i].first.c_str(), now[i].second.c_str(), g_ini);
+            wrote = true;
+        }
+    if (wrote && !g_ini_pending) g_ini_seen = ini_stamp(); // while edits wait, keep noticing them
+}
+// Re-read overkill.ini after a hand edit: everything applies at once, as a script reload would.
+void apply_ini_edit()
+{
+    read_config();
+    g_ini_seen = ini_stamp();
+    g_ini_pending = false;
+    if (g_cfg.log) logf(VISE_LOG_INFO, "overkill: applied the edits to overkill.ini");
+}
+
+// Presets: numbered slots in overkill.ini ([preset1] ...), each a full copy of the settings. Logging stays as it is.
+constexpr int kPresets = 3;
+int g_preset_known[kPresets] = {-1, -1, -1}; // cached: -1 not checked yet, 0 empty, 1 saved
+bool preset_saved(int slot)
+{
+    if (g_preset_known[slot] < 0) {
+        char sec[16], v[8];
+        std::snprintf(sec, sizeof sec, "preset%d", slot + 1);
+        GetPrivateProfileStringA(sec, "Saved", "", v, sizeof v, g_ini);
+        g_preset_known[slot] = v[0] != 0;
+    }
+    return g_preset_known[slot] == 1;
+}
+void save_preset(int slot)
+{
+    char sec[16];
+    std::snprintf(sec, sizeof sec, "preset%d", slot + 1);
+    g_section = sec;
+    save_config();
+    WritePrivateProfileStringA(sec, "Saved", "true", g_ini);
+    g_section = "overkill";
+    g_preset_known[slot] = 1;
+    g_ini_seen = ini_stamp();
+}
+bool load_preset(int slot)
+{
+    if (!preset_saved(slot)) return false;
+    char sec[16];
+    std::snprintf(sec, sizeof sec, "preset%d", slot + 1);
+    const bool log = g_cfg.log;
+    g_section = sec;
+    read_config();
+    g_section = "overkill";
+    g_cfg.log = log;
+    save_config(); // the loaded preset becomes the live settings
+    g_ini_pending = false;
+    return true;
 }
 
 // ------------------------------------------------------------------ vise-menu page
@@ -1129,18 +1458,28 @@ struct MenuApi { // vise-menu public extension ABI v1
 };
 
 namespace menu {
-enum Row { Enabled, Explosions, Vehicles, AnyHit, Share, Fatal, Dying, KillCam, CamRange,
-           CamFirst, CamLast = CamFirst + 4 * 5 - 1, Blood, Logging, Count };
-// kill cam rows come in fours (on, advanced, chance, length), in KillKind order
-inline int cam_kind(int row) { return row >= CamFirst && row <= CamLast ? (row - CamFirst) / 4 : -1; }
-inline bool cam_adv_row(int row) { return cam_kind(row) >= 0 && (row - CamFirst) % 4 == 1; }
-inline bool cam_chance_row(int row) { return cam_kind(row) >= 0 && (row - CamFirst) % 4 == 2; }
-inline bool cam_length_row(int row) { return cam_kind(row) >= 0 && (row - CamFirst) % 4 == 3; }
+enum Row { IniApply, IniAlwaysApply, IniStopAsking, Enabled, Explosions, Vehicles, AnyHit, Share, Fatal, Dying, KillCam, CamRange, SlowSpeed, Cooldown,
+           AdvLongFrom, AdvHold, AdvFreeze, AdvFly, CamFirst, CamLast = CamFirst + 5 * 5 - 1, Blood, Logging, IniMode, PartsOn, PartFirst,
+           PartLast = PartFirst + 6, PresetFirst, PresetLast = PresetFirst + 2 * kPresets - 1, Count };
+// kill cam rows come in fives (on, advanced, approach, chance, length), in KillKind order
+inline int cam_kind(int row) { return row >= CamFirst && row <= CamLast ? (row - CamFirst) / 5 : -1; }
+inline bool cam_adv_row(int row) { return cam_kind(row) >= 0 && (row - CamFirst) % 5 == 1; }
+inline bool cam_approach_row(int row) { return cam_kind(row) >= 0 && (row - CamFirst) % 5 == 2; }
+inline bool cam_chance_row(int row) { return cam_kind(row) >= 0 && (row - CamFirst) % 5 == 3; }
+inline bool cam_length_row(int row) { return cam_kind(row) >= 0 && (row - CamFirst) % 5 == 4; }
+// preset rows come in pairs (save, load)
+inline int preset_slot(int row) { return row >= PresetFirst && row <= PresetLast ? (row - PresetFirst) / 2 : -1; }
 constexpr const char* page_id = "overkill_settings";
 constexpr const char* cam_page_id = "overkill_killcam"; // the kill cam rows, on their own page
 const MenuApi* api = nullptr;
-uint64_t page = 0, cam_page = 0;
-inline const char* page_of(int row) { return row >= KillCam && row <= CamLast ? cam_page_id : page_id; }
+constexpr const char* parts_page_id = "overkill_parts"; // damage needed per body part
+constexpr const char* presets_page_id = "overkill_presets"; // save and load whole sets of settings
+uint64_t page = 0, cam_page = 0, parts_page = 0, presets_page = 0;
+inline const char* page_of(int row)
+{
+    return row >= KillCam && row <= CamLast ? cam_page_id : row >= PartsOn && row <= PartLast ? parts_page_id
+         : row >= PresetFirst && row <= PresetLast ? presets_page_id : page_id;
+}
 std::array<uint64_t, Count> items{};
 std::string shown;
 double retry = 0;
@@ -1157,7 +1496,8 @@ const MenuApi* resolve()
 }
 bool* flag(int row)
 {
-    if (const int k = cam_kind(row); k >= 0) return (cam_chance_row(row) || cam_length_row(row)) ? nullptr : cam_adv_row(row) ? &g_cfg.cam_adv[k] : &g_cfg.cam_on[k];
+    if (const int k = cam_kind(row); k >= 0) return (cam_chance_row(row) || cam_length_row(row) || cam_approach_row(row)) ? nullptr : cam_adv_row(row) ? &g_cfg.cam_adv[k] : &g_cfg.cam_on[k];
+    if (preset_slot(row) >= 0) return nullptr;
     switch (row) {
     case Enabled: return &g_cfg.enabled;
     case Explosions: return &g_cfg.explosions;
@@ -1167,6 +1507,7 @@ bool* flag(int row)
     case Dying: return &g_cfg.dying;
     case KillCam: return &g_cfg.kill_cam;
     case Blood: return &g_cfg.blood_pools;
+    case PartsOn: return &g_cfg.part_thresholds;
     case Logging: return &g_cfg.log;
     default: return nullptr;
     }
@@ -1193,21 +1534,58 @@ std::array<std::string, Count> labels()
     l[KillCam] = "Kill cam (slow motion and camera) on";
     std::snprintf(b, sizeof b, "   Kill cam range: %.0f m, gunshots any distance (press to change)", g_cfg.killcam_range);
     l[CamRange] = b;
+    std::snprintf(b, sizeof b, "   Slow motion speed: %.0f%% (press to change)", g_cfg.slowmo_speed * 100);
+    l[SlowSpeed] = b;
+    std::snprintf(b, sizeof b, "   Time between kill cams: %.2g seconds (press to change)", g_cfg.slowmo_cooldown);
+    l[Cooldown] = b;
+    if (g_cfg.adv_long_from > 0) std::snprintf(b, sizeof b, "   Advanced, long shots: from %.0f m (press to change)", g_cfg.adv_long_from);
+    else std::snprintf(b, sizeof b, "   Advanced, long shots: off (press to change)");
+    l[AdvLongFrom] = b;
+    std::snprintf(b, sizeof b, "   Advanced, long shots: zoom hold %.2g seconds (press to change)", g_cfg.adv_long_hold);
+    l[AdvHold] = b;
+    std::snprintf(b, sizeof b, "   Advanced, long shots: frozen close-up %.2g seconds (press to change)", g_cfg.adv_freeze);
+    l[AdvFreeze] = b;
+    std::snprintf(b, sizeof b, "   Advanced: fly-in speed x%.2g (press to change)", g_cfg.adv_fly_speed);
+    l[AdvFly] = b;
     static const char* what[5] = {"Driving kills", "Headshots", "Other gunshot kills", "Explosion kills", "Bleed-outs"};
     for (int k = 0; k < 5; ++k) {
-        l[CamFirst + 4 * k] = std::string("   Kill cam on ") + what[k];
-        l[CamFirst + 4 * k + 1] = std::string("   ") + what[k] + ": advanced kill cam (off: basic)";
+        static const char* approach[4] = {"by distance", "fly", "zoom, then cut", "cut"};
+        l[CamFirst + 5 * k] = std::string("   Kill cam on ") + what[k];
+        l[CamFirst + 5 * k + 1] = std::string("   ") + what[k] + ": advanced kill cam (off: basic)";
+        std::snprintf(b, sizeof b, "   %s, advanced: %s (press to change)", what[k], approach[g_cfg.cam_approach[k]]);
+        l[CamFirst + 5 * k + 2] = b;
         std::snprintf(b, sizeof b, "   %s chance: %.0f%% (press to change)", what[k], g_cfg.cam_chance[k]);
-        l[CamFirst + 4 * k + 2] = b;
+        l[CamFirst + 5 * k + 3] = b;
         std::snprintf(b, sizeof b, "   %s length: %.2g seconds (press to change)", what[k], g_cfg.cam_seconds[k]);
-        l[CamFirst + 4 * k + 3] = b;
+        l[CamFirst + 5 * k + 4] = b;
     }
     l[Blood] = "Blood pools where they land";
+    if (g_ini_pending) {
+        l[IniApply] = "overkill.ini was edited: apply the changes now";
+        l[IniAlwaysApply] = "   Apply now, and always apply edits from now on";
+        l[IniStopAsking] = "   Don't apply, and stop asking (reload scripts yourself)";
+    }
+    static const char* ini_mode[3] = {"ask first", "apply them straight away", "ignore them (reload scripts yourself)"};
+    l[IniMode] = std::string("When overkill.ini is edited: ") + ini_mode[g_cfg.ini_changes] + " (press to change)";
     l[Logging] = "Log each burst to vise.log";
+    l[PartsOn] = "Damage needed per body part";
+    static const char* part_names[7] = {"Head", "Hand", "Forearm", "Upper arm (whole arm)", "Foot", "Calf", "Thigh (whole leg)"};
+    for (int k = 0; k < 7; ++k) {
+        std::snprintf(b, sizeof b, "   %s: %.0f%% of health in one hit (press to change)", part_names[k], g_cfg.part_share[k] * 100);
+        l[PartFirst + k] = b;
+    }
+    for (int k = 0; k < kPresets; ++k) {
+        std::snprintf(b, sizeof b, "Save current settings to preset %d%s", k + 1, preset_saved(k) ? " (replaces it)" : "");
+        l[PresetFirst + 2 * k] = b;
+        std::snprintf(b, sizeof b, "Load preset %d%s", k + 1, preset_saved(k) ? "" : " (empty)");
+        l[PresetFirst + 2 * k + 1] = b;
+    }
     return l;
 }
 const char* describe(int row)
 {
+    if (row >= PartFirst && row <= PartLast)
+        return "How much of a ped's max health one hit on this part must remove to take it off. Lower comes off easier. Each press steps through 5, 10, 15, 20, 25, 30, 35, 40, 50, 65, 80 and 100%.";
     if (const int k = cam_kind(row); k >= 0) {
         static const char* on[5] = {
             "Kill cam for people you kill with a vehicle you are driving.",
@@ -1215,6 +1593,8 @@ const char* describe(int row)
             "Kill cam for your other gunshot kills (not the head).",
             "Kill cam for people your explosions kill.",
             "Kill cam when a maimed ped finally bleeds out near you."};
+        if (cam_approach_row(row))
+            return "How the advanced kill cam gets from your view to the victim. By distance: it flies, and past the long-shot distance it first zooms down the line of fire while their area loads. Fly: it always flies from your view. Zoom, then cut: it zooms down the line of fire, then cuts to them. Cut: straight to the close-up. Kills past 200 m always zoom, then cut, whatever is chosen here.";
         if (cam_adv_row(row))
             return "Advanced kill cam: time freezes the moment they die, you included, the camera flies to them, then their death plays in slow motion before it speeds up and returns to you. Off: the basic one, a quicker slow-motion sweep round them.";
         if (cam_length_row(row))
@@ -1222,13 +1602,31 @@ const char* describe(int row)
         return cam_chance_row(row) ? "How likely the kill cam is for this kind of kill. Each press steps through 0, 10, 25, 50, 75, 90 and 100%." : on[k];
     }
     switch (row) {
+    case IniApply: return "You edited overkill.ini while the game was running. Apply those changes now, as a script reload would. You'll be asked again next time.";
+    case IniAlwaysApply: return "Apply the changes now, and from now on apply edits to overkill.ini as soon as they're saved, without asking. Change this later with 'When overkill.ini is edited' on this page.";
+    case IniStopAsking: return "Leave the changes unapplied and stop asking. Edits to overkill.ini then wait until you reload scripts yourself. Change this later with 'When overkill.ini is edited' on this page.";
+    case IniMode: return "What happens when overkill.ini is edited by hand while the game is running. Ask first: these rows appear at the top of this page. Apply them straight away: no asking. Ignore them: nothing happens until you reload scripts yourself. Settings changed in this menu always apply at once.";
+    default: break;
+    }
+    if (const int k = preset_slot(row); k >= 0)
+        return (row - PresetFirst) % 2 == 0
+            ? "Saves every Overkill setting as it is now (all pages) to this preset slot in overkill.ini, replacing what was there."
+            : "Loads every Overkill setting from this preset slot, replacing the current ones (logging stays as it is).";
+    switch (row) {
     case Enabled: return "Peds hit hard enough lose body parts through the game's own dismemberment system.";
     case Explosions: return "Tank shells, rockets, grenades and other explosions that deal enough damage in one hit.";
     case Vehicles: return "Being run over or rammed hard enough by any vehicle takes off the piece that was hit: hand, forearm, foot, leg or head.";
     case AnyHit: return "Gunshots, melee and any other cause, when one hit removes enough health. Only the part that was hit comes off.";
-    case Share: return "How much of a ped's max health one hit must remove before anything comes off. Lower means more cuts.";
+    case Share: return "How much of a ped's max health one hit must remove before anything comes off. With damage per body part on, this is only for torso hits (which put them in the dying state). Lower means more cuts.";
+    case PartsOn: return "On: each body part has its own damage needed below, so a hand comes off far easier than a whole arm, and bullets follow these too (the game's own bullet gore roll is held off). Off: every part uses Damage needed on the main page, and bullets also get the game's roll (GunshotChance).";
     case Fatal: return "On: losing the head or bursting kills at once. Losing an arm or a leg puts the ped down to bleed out (BleedOutSeconds in overkill.ini).";
     case Dying: return "On: maimed and badly hurt peds go into the game's own injured state (crawling, writhing) while they bleed out. Off: they lie limp.";
+    case SlowSpeed: return "Game speed while the kill cam plays, as a share of normal speed. Each press steps through 5, 10, 15, 20, 25, 35 and 50%.";
+    case Cooldown: return "How long after one kill cam ends before the next one can start. Each press steps through 0, 1, 2, 3, 5 and 10 seconds.";
+    case AdvLongFrom: return "Advanced kill cam on kills at least this far away: their area loads in full detail, the close-up stays frozen longer, and with the by-distance approach the view first zooms down the line of fire to them, so their detailed model loads before the camera gets there. Each press steps through 50, 75, 100, 150 and 200 m, then off. Kills past 200 m always count as long shots.";
+    case AdvHold: return "How long the zoom toward the victim holds before the camera flies or cuts to them. Farther shots hold longer, up to twice this. Shorter gets there sooner but gives their area less time to load. Each press steps through 0.2, 0.3, 0.45, 0.6, 0.8 and 1 second.";
+    case AdvFreeze: return "After a long shot, how long time stays frozen on the close-up of the victim before their death plays in slow motion. Each press steps through 0.3, 0.5, 0.8, 1.2, 1.6 and 2 seconds.";
+    case AdvFly: return "How fast the advanced kill cam flies from your view to the victim. Each press steps through x0.5, x0.75, x1, x1.5 and x2.";
     case CamRange: return "How far away a driving, explosion or bleed-out kill can be and still get the kill cam. Your gunshot kills (sniper kills too) count at any distance. Each press steps through 30, 60, 100, 200 and 500 m.";
     case KillCam: return "Your kills slow the game and cut to a camera on the victim as they die, then back to your view. Off: no slowdown and no camera. Choose below which kills set it off, basic or advanced, how often and for how long. Only while nothing else changes game speed.";
     case Blood: return "Bodies that burst or lose a limb leave pools of blood on the floor where they land. Whole-body bursts leave the most (BloodAmount in overkill.ini).";
@@ -1248,6 +1646,7 @@ void build()
     for (auto& it : items) if (it) api->remove_item(it);
     items.fill(0);
     for (int r = 0; r < Count; ++r) {
+        if (l[r].empty()) continue; // hidden (the edit prompt when there is nothing to apply)
         void* user = reinterpret_cast<void*>(intptr_t(r + 1));
         if (bool* f = flag(r)) api->toggle(page_of(r), l[r].c_str(), describe(r), *f, on_toggle, user, &items[r]);
         else api->action(page_of(r), l[r].c_str(), describe(r), on_action, user, &items[r]);
@@ -1257,20 +1656,40 @@ void build()
 void tick()
 {
     const MenuApi* now = resolve();
-    if (now != api) { api = nullptr; page = 0; cam_page = 0; items.fill(0); shown.clear(); }
+    if (now != api) { api = nullptr; page = 0; cam_page = 0; parts_page = 0; presets_page = 0; items.fill(0); shown.clear(); }
     if (!api && now && g_time >= retry) {
         if (now->submenu(page_id, "Overkill", "Heavy hits tear off the limb they land on; direct explosions tear peds apart.", &page) == VISE_OK &&
-            now->submenu(cam_page_id, "Overkill: Kill cam", "Slow motion and a camera on your kills: which kills, basic or advanced, how often and how long.", &cam_page) == VISE_OK)
+            now->submenu(cam_page_id, "Overkill: Kill cam", "Slow motion and a camera on your kills: which kills, basic or advanced, how often and how long.", &cam_page) == VISE_OK &&
+            now->submenu(parts_page_id, "Overkill: Body parts", "How much damage each body part needs before it comes off.", &parts_page) == VISE_OK &&
+            now->submenu(presets_page_id, "Overkill: Presets", "Save all your Overkill settings to a preset slot, and load them back.", &presets_page) == VISE_OK)
             api = now;
         else {
             if (page && now->remove_submenu) now->remove_submenu(page);
-            page = 0;
+            if (cam_page && now->remove_submenu) now->remove_submenu(cam_page);
+            if (parts_page && now->remove_submenu) now->remove_submenu(parts_page);
+            if (presets_page && now->remove_submenu) now->remove_submenu(presets_page);
+            page = cam_page = parts_page = presets_page = 0;
             retry = g_time + 2;
+        }
+    }
+    // hand edits to overkill.ini, checked once a second
+    static double next_check = 0;
+    if (g_time >= next_check) {
+        next_check = g_time + 1;
+        const uint64_t st = ini_stamp();
+        if (st && st != g_ini_seen) {
+            g_ini_seen = st;
+            if (g_cfg.ini_changes == IniAlways) apply_ini_edit();
+            else if (g_cfg.ini_changes == IniAsk && !g_ini_pending) {
+                g_ini_pending = true;
+                logf(VISE_LOG_INFO, "overkill: overkill.ini was edited; apply it from the Overkill menu page");
+            }
         }
     }
     std::vector<std::pair<int, int>> todo;
     { std::lock_guard l(mutex); todo.swap(pending); }
     for (auto [row, value] : todo) {
+        const ConfigText before = config_text();
         if (bool* f = flag(row)) *f = value != 0;
         else if (cam_chance_row(row)) {
             constexpr float steps[] = {0.f, 10.f, 25.f, 50.f, 75.f, 90.f, 100.f};
@@ -1285,6 +1704,50 @@ void tick()
             for (float st : steps) if (st > g_cfg.killcam_range + .5f) { next = st; break; }
             g_cfg.killcam_range = next;
         }
+        else if (row >= SlowSpeed && row <= AdvFly) {
+            // press: the next step up, wrapping round to the first
+            auto cycle = [](float& v, std::initializer_list<float> steps) {
+                float next = *steps.begin();
+                for (float st : steps) if (st > v + .001f) { next = st; break; }
+                v = next;
+            };
+            switch (row) {
+            case SlowSpeed: cycle(g_cfg.slowmo_speed, {.05f, .1f, .15f, .2f, .25f, .35f, .5f}); break;
+            case Cooldown: cycle(g_cfg.slowmo_cooldown, {0.f, 1.f, 2.f, 3.f, 5.f, 10.f}); break;
+            case AdvLongFrom: // 50 .. 200, then off (0), then back to 50
+                if (g_cfg.adv_long_from >= 199.f) g_cfg.adv_long_from = 0.f;
+                else cycle(g_cfg.adv_long_from, {50.f, 75.f, 100.f, 150.f, 200.f});
+                break;
+            case AdvHold: cycle(g_cfg.adv_long_hold, {.2f, .3f, .45f, .6f, .8f, 1.f}); break;
+            case AdvFreeze: cycle(g_cfg.adv_freeze, {.3f, .5f, .8f, 1.2f, 1.6f, 2.f}); break;
+            case AdvFly: cycle(g_cfg.adv_fly_speed, {.5f, .75f, 1.f, 1.5f, 2.f}); break;
+            }
+        }
+        else if (row == IniApply || row == IniAlwaysApply || row == IniStopAsking) {
+            if (!g_ini_pending) continue; // already handled (a stale press)
+            if (row == IniStopAsking) { g_cfg.ini_changes = IniOff; g_ini_pending = false; }
+            else {
+                apply_ini_edit();
+                if (row == IniAlwaysApply) g_cfg.ini_changes = IniAlways;
+            }
+            WritePrivateProfileStringA("overkill", "IniChanges", kIniChangesKeys[g_cfg.ini_changes], g_ini);
+            g_ini_seen = ini_stamp();
+            continue; // only the choice is saved: the rest stays as edited
+        }
+        else if (row == IniMode) {
+            g_cfg.ini_changes = (g_cfg.ini_changes + 1) % 3;
+            if (g_cfg.ini_changes != IniAsk) g_ini_pending = false;
+        }
+        else if (cam_approach_row(row)) {
+            int& a = g_cfg.cam_approach[cam_kind(row)];
+            a = (a + 1) % 4;
+        }
+        else if (const int k = preset_slot(row); k >= 0) {
+            if ((row - PresetFirst) % 2 == 0) save_preset(k);
+            else if (load_preset(k)) { if (g_cfg.log) logf(VISE_LOG_INFO, "overkill: loaded preset %d", k + 1); }
+            shown.clear(); // labels and toggles change
+            continue;      // already saved (or nothing to load)
+        }
         else if (cam_length_row(row)) {
             constexpr float steps[] = {.75f, 1.f, 1.5f, 2.f, 3.f, 4.f, 5.f};
             float& len = g_cfg.cam_seconds[cam_kind(row)];
@@ -1292,13 +1755,20 @@ void tick()
             for (float st : steps) if (st > len + .01f) { next = st; break; }
             len = next;
         }
+        else if (row >= PartFirst && row <= PartLast) {
+            constexpr float steps[] = {.05f, .10f, .15f, .20f, .25f, .30f, .35f, .40f, .50f, .65f, .80f, 1.f};
+            float& v = g_cfg.part_share[row - PartFirst];
+            float next = steps[0];
+            for (float st : steps) if (st > v + .001f) { next = st; break; }
+            v = next;
+        }
         else if (row == Share) {
             constexpr float steps[] = {.25f, .35f, .5f, .65f, .8f, .95f};
             float next = steps[0];
             for (float s : steps) if (s > g_cfg.share + .001f) { next = s; break; }
             g_cfg.share = next;
         }
-        save_config();
+        save_changed(before);
     }
     if (api) build();
 }
@@ -1318,10 +1788,14 @@ void drop_menu()
         for (auto it : menu::items) if (it) menu::api->remove_item(it);
         if (menu::page && menu::api->remove_submenu) menu::api->remove_submenu(menu::page);
         if (menu::cam_page && menu::api->remove_submenu) menu::api->remove_submenu(menu::cam_page);
+        if (menu::parts_page && menu::api->remove_submenu) menu::api->remove_submenu(menu::parts_page);
+        if (menu::presets_page && menu::api->remove_submenu) menu::api->remove_submenu(menu::presets_page);
     }
     menu::api = nullptr;
     menu::page = 0;
     menu::cam_page = 0;
+    menu::parts_page = 0;
+    menu::presets_page = 0;
     menu::items.fill(0);
     menu::shown.clear();
 }
@@ -1353,6 +1827,7 @@ inline bool start(const vise_host_api_v1* host, uintptr_t image_base, const char
     std::snprintf(g_ini, sizeof g_ini, "%s", ini_path);
     read_config();
     if (GetFileAttributesA(g_ini) == INVALID_FILE_ATTRIBUTES) save_config();
+    g_ini_seen = ini_stamp();
     const char* who = bundled ? "overkill (bundled)" : "overkill";
     g_base = image_base ? image_base : find_image_base();
     if (!g_base) {
@@ -1364,6 +1839,7 @@ inline bool start(const vise_host_api_v1* host, uintptr_t image_base, const char
         return false;
     }
     if (!bundled) SetEnvironmentVariableW(kStandaloneMarker, L"1");
+    if (!bundled) fine_time::install();
     g_started = true;
     logf(VISE_LOG_INFO, "%s %s: dismemberment signatures verified; explosions=%d vehicles=%d gunshots=%d share=%.2f kill_cam=%d dying=%d",
          who, kVersion, g_cfg.explosions, g_cfg.vehicles, g_cfg.gunshots, g_cfg.share, g_cfg.kill_cam, g_cfg.dying);
@@ -1389,10 +1865,10 @@ inline void tick(double dt)
         static bool on = false;
         static float chance = -1.f;
         const bool want = !g_deferring && g_cfg.enabled && game::available;
-        if (want && (!on || chance != g_cfg.bullet_chance)) {
+        if (want && (!on || chance != bullet_roll())) {
             if (on) native_gore::disable();
-            native_gore::enable(g_cfg.full_limbs, g_cfg.post_mortem, g_cfg.bullet_chance);
-            chance = g_cfg.bullet_chance;
+            native_gore::enable(g_cfg.full_limbs, g_cfg.post_mortem, bullet_roll());
+            chance = bullet_roll();
             on = true;
         } else if (!want && on) {
             native_gore::disable();
@@ -1409,10 +1885,15 @@ inline void tick(double dt)
     scan();
 }
 
+// For a host that bundles Overkill and owns the engine's minimum slowed step: true while the kill cam runs,
+// when that minimum should be made tiny so the slowed world moves every frame.
+inline bool kill_cam_running() { return g_started && !g_deferring && slowmo::active; }
+
 inline void stop()
 {
     native_gore::disable();
     slowmo::stop();
+    fine_time::remove();
     drop_menu();
     g_falls.clear();
     g_bleeders.clear();

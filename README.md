@@ -11,6 +11,31 @@ freezes at the kill and the camera flies to the victim.
 It uses the game's own dismemberment, injury, ragdoll, camera and blood-pool systems,
 so everything you see is the game's native effect. It adds no models, textures or sounds.
 
+## What's new in 0.6.0
+
+- **Damage needed per body part.** A new **Overkill: Body parts** page sets how much of
+  a ped's health one hit must remove to take each part off: a hand or foot comes off far
+  easier than a whole arm or leg, or the head. Bullets follow these too.
+- **Smoother slow motion.** During a kill cam the slowed world now moves every frame
+  instead of in visible steps.
+- **A smoother advanced kill cam.** The camera moves are blended by the game every
+  frame, so the fly-in, the close-up and the drift no longer stutter.
+- **Long shots done properly.** On kills past 100 m, time stays frozen while the view
+  zooms down the line of fire to the victim, so their surroundings and their detailed
+  model load before the camera gets there (no more rough, low-detail victim, hitch or
+  sudden jump in video memory). Kills past 200 m zoom, then cut straight to them. Kill
+  cams that start while you are aiming down a scope no longer show the inside of it.
+- **Choose how the camera gets there.** Each kind of kill can use by distance (the
+  default), fly, zoom then cut, or cut.
+- **More kill cam settings in the menu:** slow-motion speed, time between kill cams,
+  the long-shot distance, how long the zoom holds, how long the close-up stays frozen,
+  and the fly-in speed.
+- **Presets.** A new **Overkill: Presets** page saves all your settings to one of three
+  slots and loads them back.
+- **Edit overkill.ini while you play.** Overkill notices when the file is saved and
+  offers to apply the changes, or applies them straight away (`IniChanges`). Settings
+  changed in the menu no longer rewrite the rest of the file.
+
 ## What's new in 0.5.0
 
 - **Advanced kill cam.** Time freezes the moment they die, you included; the camera flies
@@ -86,6 +111,17 @@ can cut to a kill cam. There are two kinds:
   beat, then their death plays out in slow motion as the camera drifts round them. Then
   the speed comes back and the view returns to you.
 
+How the advanced camera gets to the victim is set per kind of kill:
+
+- **By distance** (default): it flies in. On long shots (past 100 m by default) time stays
+  frozen while the view first zooms down the line of fire to them, so their area and
+  their detailed model load before the camera arrives.
+- **Fly:** always flies from your view.
+- **Zoom, then cut:** zooms down the line of fire, then cuts to the close-up.
+- **Cut:** straight to the close-up.
+
+Kills past 200 m always zoom, then cut, so only the one place has to load.
+
 Gunshot kills (headshots and others, sniper kills included) count at any distance.
 Driving, explosion and bleed-out kills count within the kill cam range (60 m by default).
 Each kind of kill has its own switch, style, chance and length:
@@ -113,7 +149,7 @@ Kill Shot" camera (in the game's settings); lower its frequency if you get both.
 
 ## Install
 
-1. Download `OverkillVI-0.5.0.zip` from
+1. Download `OverkillVI-0.6.0.zip` from
    [Releases](https://github.com/WinterMeat/OverkillVI/releases/latest).
 2. Copy `overkill.asi`, and optionally `overkill.ini`, into your VISE `plugins`
    folder (for VODKA: `%LOCALAPPDATA%\VODKA\plugins`). When updating, keep your
@@ -124,7 +160,7 @@ Kill Shot" camera (in the game's settings); lower its frequency if you get both.
 `vise.log` should contain:
 
 ```text
-[INFO] overkill 0.5.0: dismemberment signatures verified; explosions=1 vehicles=1 gunshots=1 share=0.50 kill_cam=1 dying=1
+[INFO] overkill 0.6.0: dismemberment signatures verified; explosions=1 vehicles=1 gunshots=1 share=0.50 kill_cam=1 dying=1
 [INFO] loaded plugin 'overkill.asi'
 ```
 
@@ -142,9 +178,15 @@ built-in copy stands down (no double cuts or double blood), and both use the sam
 ## Settings
 
 Open the VISE menu (F4 or Insert) and go to **Extensions & Custom Menus > Overkill**;
-the kill cam rows are on **Extensions & Custom Menus > Overkill: Kill cam**.
+the kill cam rows are on **Overkill: Kill cam**, the damage needed per body part on
+**Overkill: Body parts**, and presets on **Overkill: Presets**.
 Changes apply immediately and are saved to `plugins\overkill.ini`. Rows marked
-"(press)" step through their values each time you press them.
+"(press)" step through their values each time you press them. Editing `overkill.ini` while the game runs works
+too: by default the Overkill page asks whether to apply the edits (see `IniChanges`).
+
+**Presets:** on **Extensions & Custom Menus > Overkill: Presets**, *Save current settings to preset N*
+stores every Overkill setting (all pages) in one of three slots, and *Load preset N* brings them back.
+Slots are kept in `overkill.ini` as `[preset1]` to `[preset3]`, so they can be copied or shared too.
 
 | Setting | INI key | Default | What it does |
 | --- | --- | --- | --- |
@@ -152,7 +194,9 @@ Changes apply immediately and are saved to `plugins\overkill.ini`. Rows marked
 | Explosions tear bodies apart | `Explosions` | `true` | Explosion kills and heavy explosion hits. |
 | Hard vehicle hits take off what they hit | `Vehicles` | `true` | Being run over or rammed hard. |
 | Gunshots and other big hits count | `Gunshots` | `true` | Gunshots, melee and any other cause, using the same damage threshold. |
-| Damage needed (press) | `HealthShare` | `0.50` | Share of max health one hit must remove before anything comes off. Lower values mean more cuts. |
+| Damage needed (press) | `HealthShare` | `0.50` | Share of max health one hit must remove before anything comes off. Lower values mean more cuts. With damage per body part on, this is only for torso hits. |
+| Damage needed per body part | `PartThresholds` | `true` | On: each part below has its own damage needed, and bullets follow them too (the game's own bullet gore roll is held off). Off: every part uses `HealthShare`, and bullets also get `GunshotChance`. |
+| ... head, hand, forearm, upper arm, foot, calf, thigh (press) | `CutHead`, `CutHand`, `CutForearm`, `CutUpperArm`, `CutFoot`, `CutCalf`, `CutThigh` | `0.50`, `0.10`, `0.20`, `0.35`, `0.10`, `0.20`, `0.35` | Share of max health one hit on that part must remove to take it off: 5% to 100% (INI: 0.01 to 1). An upper arm or thigh takes the whole limb. |
 | Lost heads kill, lost limbs bleed out | `FatalCuts` | `true` | Off: peds keep whatever health the hit left them. |
 | (INI only) | `BleedOutSeconds` | `15` | How long a maimed ped takes to bleed out (2 to 120). |
 | Maimed peds crawl and die slowly | `DyingState` | `true` | Off: maimed peds lie limp while they bleed out. |
@@ -161,12 +205,17 @@ Changes apply immediately and are saved to `plugins\overkill.ini`. Rows marked
 | Kill cam range (press) | `KillCamRange` | `60` | How far away a driving, explosion or bleed-out kill can be: 30, 60, 100, 200 or 500 m (INI: 10 to 2000). Gunshot kills count at any distance. |
 | Kill cam on driving kills / headshots / other gunshot kills / explosion kills / bleed-outs | `KillCamDriving`, `KillCamHeadshot`, `KillCamGunshot`, `KillCamExplosion`, `KillCamBleedOut` | see [Kill cam](#kill-cam) | Which kills set it off. |
 | ... advanced kill cam (off: basic) | `KillCam<Kind>Advanced` | headshots `true`, others `false` | Advanced: time freezes, the camera flies in, then slow motion. Basic: the quicker slow-motion sweep. |
+| ... advanced approach (press) | `KillCam<Kind>Approach` | `Auto` | How the advanced camera gets to the victim. `Auto` (by distance): flies, and past the long-shot distance first zooms down the line of fire while their area loads. `Fly`: always flies. `Zoom`: zooms down the line of fire, then cuts. `Cut`: straight to the close-up. Kills past 200 m always zoom, then cut. |
 | ... chance (press) | `KillCam<Kind>Chance` | see [Kill cam](#kill-cam) | How likely it is for that kind of kill: 0, 10, 25, 50, 75, 90 or 100%. |
 | ... length (press) | `KillCam<Kind>Seconds` | `1.5` | How long it stays on the victim: 0.75, 1, 1.5, 2, 3, 4 or 5 seconds (INI: 0.3 to 6). |
-| (INI only) | `KillSlowMoSpeed` | `0.15` | Game speed during the kill cam (0.05 to 0.9). |
+| Slow motion speed (press) | `KillSlowMoSpeed` | `0.15` | Game speed during the kill cam: 5, 10, 15, 20, 25, 35 or 50% (INI: 0.05 to 0.9). |
+| Advanced, long shots: from (press) | `KillCamLongShotDistance` | `100` | From this distance the victim's area loads in full detail, the close-up stays frozen longer, and the `Auto` approach first zooms to them: 50, 75, 100, 150 or 200 m, or off (`0`). Kills past 200 m always count as long shots. |
+| Advanced: zoom hold (press) | `KillCamLongShotHold` | `0.45` | Seconds the zoom holds before the camera moves; farther shots hold up to twice this: 0.2, 0.3, 0.45, 0.6, 0.8 or 1 (INI: 0.1 to 2). |
+| Advanced, long shots: frozen close-up (press) | `KillCamCloseUpFreeze` | `0.8` | Seconds time stays frozen on the close-up after a long shot: 0.3, 0.5, 0.8, 1.2, 1.6 or 2 (INI: 0.1 to 3). |
+| Advanced: fly-in speed (press) | `KillCamFlySpeed` | `1` | How fast the camera flies in: x0.5, x0.75, x1, x1.5 or x2 (INI: 0.25 to 4). |
 | (INI only) | `KillSlowMoSeconds` | `0.65` | Shortest slow-motion hold, in seconds. |
 | (INI only) | `KillSlowMoRecover` | `0.25` | Seconds to ease back to normal speed. |
-| (INI only) | `KillSlowMoCooldown` | `2` | Seconds before the next kill cam can start. |
+| Time between kill cams (press) | `KillSlowMoCooldown` | `2` | Seconds before the next kill cam can start: 0, 1, 2, 3, 5 or 10 (INI: 0 to 30). |
 | Blood pools where they land | `BloodPools` | `true` | Blood on the floor where cut bodies land, and under those bleeding out. |
 | (INI only) | `BloodAmount` | `6` | Pools for a whole-body burst (1 to 20); a single piece leaves fewer. |
 | (INI only) | `FullLimbs` | `true` | Bullets take the whole piece they hit, not a partial cut. |
@@ -175,6 +224,7 @@ Changes apply immediately and are saved to `plugins\overkill.ini`. Rows marked
 | (INI only) | `ExplosionRadius` | `8.0` | How close an explosion must be to count, in metres. |
 | (INI only) | `DirectBlastRadius` | `3.0` | An explosion this close (in metres) tears the whole body apart. |
 | Log each burst | `Logging` | `false` | Writes one line per cut, per kill cam, per landing and per bleed-out to `vise.log`. |
+| When overkill.ini is edited (press) | `IniChanges` | `Ask` | What happens when you edit `overkill.ini` by hand while the game runs. `Ask`: rows at the top of the Overkill page offer to apply the edits now, to always apply them, or to stop asking. `Always`: edits apply as soon as the file is saved. `Off`: edits wait until you reload scripts. |
 
 `OnlyHitLimb`, `PreciseCuts` and `TorsoBurstShare` from older versions are no longer
 used: cuts always take the piece that was hit.
