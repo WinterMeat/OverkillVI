@@ -11,7 +11,10 @@ freezes at the kill and the camera flies to the victim.
 It uses the game's own dismemberment, injury, ragdoll, camera and blood-pool systems,
 so everything you see is the game's native effect. It adds no models, textures or sounds.
 
-## What's new in 0.6.0
+## What's new in 1.0.0
+
+The first full release: every part of the gore and the kill cam can now be tuned in the
+in-game menu, and saved as presets.
 
 - **Damage needed per body part.** A new **Overkill: Body parts** page sets how much of
   a ped's health one hit must remove to take each part off: a hand or foot comes off far
@@ -149,7 +152,7 @@ Kill Shot" camera (in the game's settings); lower its frequency if you get both.
 
 ## Install
 
-1. Download `OverkillVI-0.6.0.zip` from
+1. Download `OverkillVI-1.0.0.zip` from
    [Releases](https://github.com/WinterMeat/OverkillVI/releases/latest).
 2. Copy `overkill.asi`, and optionally `overkill.ini`, into your VISE `plugins`
    folder (for VODKA: `%LOCALAPPDATA%\VODKA\plugins`). When updating, keep your
@@ -160,7 +163,7 @@ Kill Shot" camera (in the game's settings); lower its frequency if you get both.
 `vise.log` should contain:
 
 ```text
-[INFO] overkill 0.6.0: dismemberment signatures verified; explosions=1 vehicles=1 gunshots=1 share=0.50 kill_cam=1 dying=1
+[INFO] overkill 1.0.0: dismemberment signatures verified; explosions=1 vehicles=1 gunshots=1 share=0.50 kill_cam=1 dying=1
 [INFO] loaded plugin 'overkill.asi'
 ```
 

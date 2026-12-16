@@ -41,7 +41,7 @@
 
 namespace overkill {
 
-inline constexpr const char* kVersion = "0.6.0";
+inline constexpr const char* kVersion = "1.0.0";
 
 namespace {
 
