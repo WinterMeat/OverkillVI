@@ -1,7 +1,9 @@
 // Overkill: standalone VISE plugin for GTA VI 1.0.2.1. All logic is in overkill_core.hpp,
-// which Quicksilver World Controls also bundles.
+// which other plugins can also build in (bundled mode).
 #define NOMINMAX
 #include "overkill_core.hpp"
+
+OVERKILL_EXPORT_GORE_API()
 
 extern "C" IMAGE_DOS_HEADER __ImageBase;
 

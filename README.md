@@ -4,12 +4,49 @@ A [VISE](https://github.com/letilav0/VISE) plugin for **GTA VI 1.0.2.1** that ma
 heavy damage tear people apart, piece by piece. A bullet, a car or a blast takes off
 the exact piece it hits: a hand, a forearm, an upper arm, a foot, a calf, a thigh or
 the head. A direct hit from a tank shell, rocket or grenade blows the whole body apart.
-People who lose a limb go down conscious, crawling and writhing, and bleed out. Your
-best kills get a kill cam: a quick slow-motion sweep, or an advanced one where time
+People who lose a limb go down conscious, crawling and writhing, and bleed out; lose
+only a hand or a foot and they live on. Your best kills get a kill cam: a quick
+slow-motion sweep, or an advanced one where time
 freezes at the kill and the camera flies to the victim.
 
 It uses the game's own dismemberment, injury, ragdoll, camera and blood-pool systems,
 so everything you see is the game's native effect. It adds no models, textures or sounds.
+
+## What's new in 1.2.0
+
+- **Lose a hand, live on.** Someone who loses a hand or a foot now goes down bleeding and
+  writhing but stays alive, for as long as the game keeps them around. Two chances on the
+  main page decide who lives: one for a hand or a foot (100% by default), one for a
+  forearm, calf, whole arm or whole leg (0% by default: they bleed out). Headshots that
+  take the head always kill.
+- **Every weapon is tuned.** What it takes to cut now depends on what hit them: each
+  weapon type (pistols, revolvers, compact and full-size SMGs, shotguns, rifles,
+  sniper rifles, machine guns, launchers, thrown, blades, blunt weapons, explosions,
+  vehicles) and each of the game's 88 weapons can have its own damage needed for every
+  body part, or simply follow its type. A new **Overkill: Weapons and gore** page
+  sets it all.
+- **Three ways to tune:** Simple (one setting for everything), by weapon type, or by
+  weapon type with any single weapon tuned on its own.
+- **Range falloff.** Hits lose strength with distance, per weapon. Shotgun pellets
+  spread: past close range they no longer take anything off.
+- **Limbs drop or fly.** A cut limb either drops away or is blasted off, at a chance you
+  set per weapon (blades always drop it).
+- **Realistic Weapons and Rockstar Weapons.** Two built-in tunings, on the Presets page.
+  Realistic Weapons follows the closest real-world weapon (most guns never take a limb
+  off). Rockstar Weapons, the default, keeps the same order of power on top of the
+  game's own weapon damage, so every gun can cut with a heavy enough hit.
+- **Tidier menus.** The kill cam page shows one kind of kill at a time (pick it at the top),
+  and the long-shot settings hide behind a switch. The presets page shows one slot at a
+  time. Rows for switches that are off are hidden. "Lost heads kill, lost limbs bleed out"
+  left the menu: it stays on, as `FatalCuts` in `overkill.ini`.
+- **The machete and the cleaver count as blades.** The game files them as blunt weapons,
+  so they were tuned like clubs.
+- **Focus works with Overkill.** Focus slows time again (Overkill only takes over the game's
+  timer while a kill cam runs), and kill cams now work while you're in Focus: the slower
+  of the two wins.
+- Replaced by the weapon tuning: Explosions, Vehicles, Gunshots, Damage needed,
+  Gunshot chance and the Body parts page. Your old body-part values become the Simple
+  settings.
 
 ## What's new in 1.0.1
 
@@ -75,17 +112,12 @@ in-game menu, and saved as presets.
 
 ## How it works
 
-Every game tick, Overkill reads the health of every ped in the world. If a ped loses
-a large share of their health in a single hit (50% by default), Overkill checks what
-did it:
-
-- **Explosion:** an explosion within 8 m of the ped (tank shells, rockets, grenades,
-  sticky bombs, exploding cars and so on).
-- **Vehicle:** the ped was hit by any vehicle (run over or rammed).
-- **Gunshot or anything else:** any other cause, such as gunshots or melee.
-
-Overkill then reads which bone the game recorded for the hit and decides what
-comes off:
+Every game tick, Overkill reads the health of every ped in the world. When a ped loses
+a share of their health in a single hit, Overkill finds out what did it: the weapon
+of whoever hurt them (or killed them), a vehicle, or an explosion within 8 m. It looks up
+that weapon's tuning (or its type's), scales the hit down for distance (range falloff),
+and reads which bone the game recorded for the hit. If what is left of the hit clears
+that body part's threshold, the part comes off:
 
 | The hit | What comes off |
 | --- | --- |
@@ -98,16 +130,62 @@ Hits on fingers, toes or the face count as the nearest piece. A ped can lose mor
 than one piece over several hits (a hand, then a leg); nothing comes off twice. The
 player is never affected.
 
-On top of that, gunshots also go through the game's own bullet dismemberment, which
-Overkill switches on fully: every hit that the game's roll lets through (75% by default)
-takes the piece it hit, even on bodies that have been dead for a while.
+The game's own random bullet dismemberment is held off: the weapon tuning decides
+every cut.
+
+### Weapon tuning
+
+On **Overkill: Weapons and gore**, *Gore is tuned* chooses how deep the tuning goes:
+
+| Mode | What applies |
+| --- | --- |
+| Simple | One set of settings for every weapon. |
+| By weapon type | Each type's own settings (or Simple, for a type without its own). |
+| By weapon type, and by weapon where set | A weapon's own settings, else its type's, else Simple. |
+
+Each set says whether the weapon can take body parts off at all, how much of a
+person's health one hit must take for each part (head, hand, forearm, whole arm,
+foot, calf, whole leg; *never* keeps it on), how much a body hit must take to put
+them down to bleed out, the range falloff (full strength up to one distance, weakest
+from another, and how much counts out there), and how often a cut limb drops away
+rather than being blasted off. Pick a type with *Weapon type*, and a single weapon with
+*Weapon*; changing any row gives that weapon or type its own settings, and *... has
+its own settings* off returns it to its type (or Simple).
+
+Weapon types are the game's own weapon groups. SMGs are split into compact (the game
+calls them one-handed) and full-size. Hits with no listed weapon count as Explosions,
+Vehicles, or Fists and other.
+
+The two built-in tunings, on **Overkill: Presets**:
+
+| | Realistic Weapons | Rockstar Weapons (default) |
+| --- | --- | --- |
+| Small pistols and SMGs (.22, .32, .38) | Never cut | Hands and feet, with heavy hits |
+| 9 mm and .45 pistols and SMGs | Never cut | Every part, with heavy hits |
+| Magnums (.357, .44, .50) | A hand, at most | Every part |
+| Assault rifles, LMGs (5.56, 7.62x39) | A hand or a foot | Every part, the head at 40% |
+| Battle and sniper rifles (7.62 NATO, .308) | Hands, feet, forearms, calves, the head | Every part, easily |
+| .50 anti-materiel | Every part | Every part, very easily |
+| Shotguns | Hands, feet, forearms, calves, the head, up close only | Every part, up close only |
+| Explosives | Everything | Everything |
+| Machete, cleaver | A hand or forearm | Every part but the leg |
+| Knives | Never cut | A hand |
+| Sledgehammer | Never cut | The head |
+| Other blunt weapons, fists, flash and fire | Never cut | Never cut |
+| Vehicles | Every part, at high damage | Every part |
+
+Shotguns lose all cutting power past close range (Realistic Weapons: full to 3 m, nothing past
+12 m; sawn-off shorter, long-barrel longer). Other guns lose part of it: pistols and SMGs
+from 15 to 60 m, rifles from 50 to 300 m, battle rifles from 75 to 400 m, the .50 from
+200 to 1000 m (Rockstar Weapons is gentler).
 
 ### What happens next
 
 | Lost | Result |
 | --- | --- |
 | The head, or the whole body | Dead at once. No more headless runners. |
-| An arm or a leg, or badly hurt | Down in the game's injured state: conscious, crawling and writhing, bleeding out over 15 seconds, with blood spreading underneath. |
+| A hand or a foot | Down in the game's injured state: conscious, crawling and writhing, bleeding, but alive (`SurviveHandFoot`, 100% by default). |
+| A larger piece of an arm or a leg, or badly hurt | Down in the game's injured state, bleeding out over 15 seconds, with blood spreading underneath (unless `SurviveLimb` lets them live). |
 
 Wherever a body lands after a cut, the game's blood pools spread on the floor around
 it: the most for a whole-body burst, less for a single piece.
@@ -191,8 +269,9 @@ built-in copy stands down (no double cuts or double blood), and both use the sam
 ## Settings
 
 Open the VISE menu (F4 or Insert) and go to **Extensions & Custom Menus > Overkill**;
-the kill cam rows are on **Overkill: Kill cam**, the damage needed per body part on
-**Overkill: Body parts**, and presets on **Overkill: Presets**.
+the kill cam rows are on **Overkill: Kill cam**, the weapon tuning on
+**Overkill: Weapons and gore** (see [Weapon tuning](#weapon-tuning)), and the built-in
+tunings and presets on **Overkill: Presets**.
 Changes apply immediately and are saved to `plugins\overkill.ini`. Rows marked
 "(press)" step through their values each time you press them. Editing `overkill.ini` while the game runs works
 too: by default the Overkill page asks whether to apply the edits (see `IniChanges`).
@@ -204,13 +283,13 @@ Slots are kept in `overkill.ini` as `[preset1]` to `[preset3]`, so they can be c
 | Setting | INI key | Default | What it does |
 | --- | --- | --- | --- |
 | Overkill dismemberment | `Enabled` | `true` | Master switch. |
-| Explosions tear bodies apart | `Explosions` | `true` | Explosion kills and heavy explosion hits. |
-| Hard vehicle hits take off what they hit | `Vehicles` | `true` | Being run over or rammed hard. |
-| Gunshots and other big hits count | `Gunshots` | `true` | Gunshots, melee and any other cause, using the same damage threshold. |
-| Damage needed (press) | `HealthShare` | `0.50` | Share of max health one hit must remove before anything comes off. Lower values mean more cuts. With damage per body part on, this is only for torso hits. |
-| Damage needed per body part | `PartThresholds` | `true` | On: each part below has its own damage needed, and bullets follow them too (the game's own bullet gore roll is held off). Off: every part uses `HealthShare`, and bullets also get `GunshotChance`. |
-| ... head, hand, forearm, upper arm, foot, calf, thigh (press) | `CutHead`, `CutHand`, `CutForearm`, `CutUpperArm`, `CutFoot`, `CutCalf`, `CutThigh` | `0.50`, `0.10`, `0.20`, `0.35`, `0.10`, `0.20`, `0.35` | Share of max health one hit on that part must remove to take it off: 5% to 100% (INI: 0.01 to 1). An upper arm or thigh takes the whole limb. |
-| Lost heads kill, lost limbs bleed out | `FatalCuts` | `true` | Off: peds keep whatever health the hit left them. |
+| Gore is tuned (press) | `Tuning` | `ByWeapon` | `Simple`, `ByType` or `ByWeapon`: see [Weapon tuning](#weapon-tuning). |
+| Simple settings | `Simple` | head 0.50, hand 0.10, forearm 0.20, upper arm 0.35, foot 0.10, calf 0.20, thigh 0.35, body 0.50 | One set for every weapon (Simple mode, and anything without its own). |
+| A type's settings | `Type.<Type>` (`Type.Pistols`, `Type.CompactSMGs`, `Type.Shotguns`...) | Rockstar Weapons | `inherit` (use Simple), or its own settings. |
+| A weapon's settings | `Weapon.<Name>` (`Weapon.Girardi ES9`...) | Rockstar Weapons | `inherit` (use its type), or its own settings. |
+| Lose a hand or a foot: live on | `SurviveHandFoot` | `100` | Percent chance someone who loses a hand or a foot stays alive, down and writhing. |
+| Lose a larger piece of a limb: live on | `SurviveLimb` | `0` | Percent chance for a forearm, calf, whole arm or whole leg. The rest bleed out (`BleedOutSeconds`). |
+| (INI only) | `FatalCuts` | `true` | On: a lost head or a burst kills at once, and a lost hand, foot or limb puts them down to live on or bleed out. Off: the game decides, and people may keep standing after losing a piece. |
 | (INI only) | `BleedOutSeconds` | `15` | How long a maimed ped takes to bleed out (2 to 120). |
 | Maimed peds crawl and die slowly | `DyingState` | `true` | Off: maimed peds lie limp while they bleed out. |
 | (INI only) | `DyingInjuryLevel` | `5` | The game's injury level held while dying (0 to 6). |
@@ -235,21 +314,33 @@ Slots are kept in `overkill.ini` as `[preset1]` to `[preset3]`, so they can be c
 | (INI only) | `BloodAmount` | `6` | Pools for a whole-body burst (1 to 20); a single piece leaves fewer. |
 | (INI only) | `FullLimbs` | `true` | Bullets take the whole piece they hit, not a partial cut. |
 | (INI only) | `PostMortem` | `true` | Bullets can still cut bodies that have been dead a while. |
-| (INI only) | `GunshotChance` | `75` | Chance (0 to 100) that a bullet hit dismembers. 0 keeps the game's own roll. |
 | (INI only) | `ExplosionRadius` | `8.0` | How close an explosion must be to count, in metres. |
 | (INI only) | `DirectBlastRadius` | `3.0` | An explosion this close (in metres) tears the whole body apart. |
 | Log each burst | `Logging` | `false` | Writes one line per cut, per kill cam, per landing and per bleed-out to `vise.log`. |
 | When overkill.ini is edited (press) | `IniChanges` | `Ask` | What happens when you edit `overkill.ini` by hand while the game runs. `Ask`: rows at the top of the Overkill page offer to apply the edits now, to always apply them, or to stop asking. `Always`: edits apply as soon as the file is saved. `Off`: edits wait until you reload scripts. |
 
-`OnlyHitLimb`, `PreciseCuts` and `TorsoBurstShare` from older versions are no longer
-used: cuts always take the piece that was hit.
+A tuning in the INI is one line: `cut` or `nocut`, each part's share of max health
+(`head=0.30`, or `never`), `torso=` for the bleed-out, `falloff=15-60:0.50` (full
+strength to 15 m, 50% from 60 m on) or `falloff=off`, and `drop=0.40` (the chance a cut
+limb drops away). For example:
+
+```ini
+Tuning=ByWeapon
+Type.Shotguns=cut head=0.25 hand=0.10 forearm=0.15 upperarm=0.30 foot=0.10 calf=0.15 thigh=0.35 torso=0.35 falloff=5-15:0.00 drop=0.20
+Weapon.Girardi ES9=inherit
+```
+
+`Explosions`, `Vehicles`, `Gunshots`, `HealthShare`, `GunshotChance`, `PartThresholds` and
+`Cut<Part>` from 1.0 are no longer used (the old body-part values become `Simple` the
+first time). `OnlyHitLimb`, `PreciseCuts` and `TorsoBurstShare` from older versions are
+not used either.
 
 With logging on, it looks like:
 
 ```text
-[INFO] overkill: gunshot/hit took 150 of 150 health (bone 0x34C53E77) -> head: accepted
+[INFO] overkill: Duke 556 (Rifles, 14 m) took 150 of 150 health (100% counted, bone 0x34C53E77) -> head blasted off: accepted
 [INFO] overkill: headshot kill, advanced kill cam (0.15x)
-[INFO] overkill: vehicle took 100 of 150 health (bone 0x3314F242) -> left calf: accepted
+[INFO] overkill: Vehicles (3 m) took 100 of 150 health (67% counted, bone 0x3314F242) -> left calf drops: accepted
 [INFO] overkill: lost a leg, dying state (crawl and bleed out) over 15s
 [INFO] overkill: body landed 0.43s after the cut (limb, 1 part(s), height 0.10) -> blood=1
 [INFO] overkill: bled out
