@@ -11,6 +11,16 @@ freezes at the kill and the camera flies to the victim.
 It uses the game's own dismemberment, injury, ragdoll, camera and blood-pool systems,
 so everything you see is the game's native effect. It adds no models, textures or sounds.
 
+## What's new in 1.0.1
+
+- **Your partner and story characters are safe.** Lucia or Jason (whoever you're not
+  playing), anyone in your group, and the game's story characters are no longer cut, put
+  in the dying state or bled out. Two switches on the main page turn this off.
+- **No more deaths from spawning or reloading.** When people spawn, or the game reloads
+  after you die, it sets their health directly. Overkill took that as a big hit and could
+  make them bleed out. It now waits a few seconds after spawns and loading, and only acts
+  on damage the game says came from a person, a vehicle, an object or an explosion.
+
 ## What's new in 1.0.0
 
 The first full release: every part of the gore and the kill cam can now be tuned in the
@@ -152,7 +162,7 @@ Kill Shot" camera (in the game's settings); lower its frequency if you get both.
 
 ## Install
 
-1. Download `OverkillVI-1.0.0.zip` from
+1. Download `OverkillVI-1.0.1.zip` from
    [Releases](https://github.com/WinterMeat/OverkillVI/releases/latest).
 2. Copy `overkill.asi`, and optionally `overkill.ini`, into your VISE `plugins`
    folder (for VODKA: `%LOCALAPPDATA%\VODKA\plugins`). When updating, keep your
@@ -163,7 +173,7 @@ Kill Shot" camera (in the game's settings); lower its frequency if you get both.
 `vise.log` should contain:
 
 ```text
-[INFO] overkill 1.0.0: dismemberment signatures verified; explosions=1 vehicles=1 gunshots=1 share=0.50 kill_cam=1 dying=1
+[INFO] overkill 1.0.1: dismemberment signatures verified; explosions=1 vehicles=1 gunshots=1 share=0.50 kill_cam=1 dying=1
 [INFO] loaded plugin 'overkill.asi'
 ```
 
@@ -204,6 +214,8 @@ Slots are kept in `overkill.ini` as `[preset1]` to `[preset3]`, so they can be c
 | (INI only) | `BleedOutSeconds` | `15` | How long a maimed ped takes to bleed out (2 to 120). |
 | Maimed peds crawl and die slowly | `DyingState` | `true` | Off: maimed peds lie limp while they bleed out. |
 | (INI only) | `DyingInjuryLevel` | `5` | The game's injury level held while dying (0 to 6). |
+| Spare your partner and companions | `SpareCompanions` | `true` | Your partner (Lucia or Jason, whoever you aren't playing) and anyone in your group are left alone, like you: no cuts, no dying state, no bleeding out. |
+| Spare story characters | `SpareStoryCharacters` | `true` | The game's story characters (its persistent, named cast) and anyone the game won't let be hurt are left alone. |
 | Kill cam (slow motion and camera) | `KillCam` | `true` | Master switch for the kill cam: off means no slowdown and no camera. |
 | Kill cam range (press) | `KillCamRange` | `60` | How far away a driving, explosion or bleed-out kill can be: 30, 60, 100, 200 or 500 m (INI: 10 to 2000). Gunshot kills count at any distance. |
 | Kill cam on driving kills / headshots / other gunshot kills / explosion kills / bleed-outs | `KillCamDriving`, `KillCamHeadshot`, `KillCamGunshot`, `KillCamExplosion`, `KillCamBleedOut` | see [Kill cam](#kill-cam) | Which kills set it off. |

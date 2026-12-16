@@ -41,7 +41,7 @@
 
 namespace overkill {
 
-inline constexpr const char* kVersion = "1.0.0";
+inline constexpr const char* kVersion = "1.0.1";
 
 namespace {
 
@@ -76,6 +76,8 @@ struct Config {
     bool blood_pools = true;    // pool blood on the floor where bodies land
     int blood_amount = 6;       // pools per whole-body burst (limb cuts get fewer)
     bool dying = true;          // maimed or badly hurt peds go down into the game's dying state (crawl, bleed out)
+    bool spare_companions = true; // your partner (Lucia or Jason) and peds in your group are left alone
+    bool spare_story = true;      // story characters (the game's persistent characters, and anyone it won't let die)
     int dying_level = 5;        // injury level held while dying (0..6)
     float slowmo_speed = .15f;
     float slowmo_seconds = .65f;
@@ -1107,10 +1109,12 @@ struct Tracked {
     int32_t max_health = 0;
     bool skip = false;      // player or non-human
     uint64_t cut = 0;       // limbs already taken off
+    double seen_at = 0;     // when the scan first saw it (just spawned: health still being set up)
 };
 std::vector<Tracked> g_peds;
 int g_bursts = 0;
 uint32_t g_player_id = game::invalid_ped; // attacker credited for bursts
+double g_settle_until = 0;                // health changes are not damage until then (loading, reload after death)
 
 const char* cause_name(int c) { return c == 1 ? "explosion" : c == 2 ? "vehicle" : c == 3 ? "gunshot/hit" : "none"; }
 
@@ -1121,6 +1125,33 @@ void scan()
     if (g_peds.size() < pool.capacity) g_peds.resize(pool.capacity);
 
     const auto player = vise::game::Player::local(g_inv).ped_handle();
+    // Spawning, loading and reloading after a death set peds' health directly (150 down to 100, all at once):
+    // health drops then are not damage. Hold off until a few seconds after the screen is back and you are alive.
+    if (g_inv.call<bool>(vise::natives::DLC::GET_IS_LOADING_SCREEN_ACTIVE) ||
+        g_inv.call<bool>(vise::natives::CAMERA::IS_SCREEN_FADED_OUT) ||
+        (player.valid() && g_inv.call<bool>(vise::natives::PED::IS_PED_DEAD_OR_DYING, player, true)))
+        g_settle_until = g_time + 3.0;
+    const bool settling = g_time < g_settle_until;
+    // your partner (the protagonist you are not playing), spared with the rest of your group
+    vise::NativeHandle partner{};
+    vise::NativeHandle your_group{};
+    if (g_cfg.spare_companions) {
+        partner = vise::game::Protagonist(g_inv).get_partner_ped();
+        if (player.valid()) your_group = vise::game::Ped(g_inv, player).get_ped_group_index();
+    }
+    // story characters: the game's persistent characters (its named cast), and anyone it has made undamageable
+    auto story = [&](const vise::NativeHandle& h) {
+        if (!g_cfg.spare_story) return false;
+        if (!g_inv.call<bool>(vise::natives::ENTITY::GET_ENTITY_CAN_BE_DAMAGED, h)) return true;
+        return g_inv.call<vise::NativeHandle>(vise::natives::PERSCHAR::_GET_PERSCHAR_INDEX_FROM_PED_INDEX, h).valid();
+    };
+    auto companion = [&](const vise::NativeHandle& h) {
+        if (!g_cfg.spare_companions) return false;
+        if (partner.valid() && h.lo == partner.lo && h.hi == partner.hi) return true;
+        if (!your_group.valid()) return false;
+        const vise::NativeHandle g = vise::game::Ped(g_inv, h).get_ped_group_index();
+        return g.valid() && g.lo == your_group.lo && g.hi == your_group.hi;
+    };
 
     for (uint32_t i = 0; i < pool.capacity; ++i) {
         uint32_t id = 0;
@@ -1131,6 +1162,7 @@ void scan()
         if (t.id != id) { // new ped in this slot
             t = Tracked{};
             t.id = id;
+            t.seen_at = g_time;
             if (!game::to_handle(ent, h)) { t.skip = true; continue; }
             const bool is_player = player.valid() && h.lo == player.lo && h.hi == player.hi;
             if (is_player) g_player_id = id;
@@ -1156,19 +1188,38 @@ void scan()
         // the lowest threshold anything could use; the hit part's own threshold is checked once it is known
         float lowest = g_cfg.share;
         if (g_cfg.part_thresholds) for (float v : g_cfg.part_share) lowest = (std::min)(lowest, v);
-        if (drop <= 0 || drop < lowest * t.max_health) continue;
+        if (drop <= 0) continue;
+        if (drop < lowest * t.max_health) {
+            // too small to matter: forget who did it, so an old hit can't vouch for a later health change
+            g_inv.invoke_void(vise::natives::ENTITY::CLEAR_ENTITY_LAST_DAMAGE_ENTITY, h);
+            continue;
+        }
+        if (settling || g_time - t.seen_at < 3.0) continue; // just spawned or reloaded: health being set, not damage
+        if (companion(h) || story(h)) {
+            if (g_cfg.log) logf(VISE_LOG_INFO, "overkill: %d of %d health off your partner, a companion or a story character -> spared", drop, t.max_health);
+            g_inv.invoke_void(vise::natives::ENTITY::CLEAR_ENTITY_LAST_DAMAGE_ENTITY, h);
+            continue;
+        }
 
         // find out what did it
         int cause = 0;
         const auto at = g_inv.call<vise::Vec3>(vise::natives::ENTITY::GET_ENTITY_COORDS, h, true);
-        if (g_cfg.explosions && vise::game::Fire(g_inv).is_explosion_in_sphere(
-                vise::game::ExplosionTag::DontCare, at, g_cfg.explosion_radius))
+        const bool blast = vise::game::Fire(g_inv).is_explosion_in_sphere(vise::game::ExplosionTag::DontCare, at, g_cfg.explosion_radius);
+        const bool by_vehicle = g_inv.call<bool>(vise::natives::ENTITY::HAS_ENTITY_BEEN_DAMAGED_BY_ANY_VEHICLE, h);
+        const bool by_ped = g_inv.call<bool>(vise::natives::ENTITY::HAS_ENTITY_BEEN_DAMAGED_BY_ANY_PED, h);
+        const bool by_object = g_inv.call<bool>(vise::natives::ENTITY::HAS_ENTITY_BEEN_DAMAGED_BY_ANY_OBJECT, h);
+        g_inv.invoke_void(vise::natives::ENTITY::CLEAR_ENTITY_LAST_DAMAGE_ENTITY, h);
+        if (!blast && !by_vehicle && !by_ped && !by_object) {
+            // health set by a script, or a short fall: nothing hit them
+            if (g_cfg.log) logf(VISE_LOG_INFO, "overkill: %d of %d health gone with nothing hitting them -> ignored", drop, t.max_health);
+            continue;
+        }
+        if (g_cfg.explosions && blast)
             cause = 1;
-        else if (g_cfg.vehicles && g_inv.call<bool>(vise::natives::ENTITY::HAS_ENTITY_BEEN_DAMAGED_BY_ANY_VEHICLE, h))
+        else if (g_cfg.vehicles && by_vehicle)
             cause = 2;
         else
             cause = 3; // gunshots and the rest: cut only if Gunshots is on (the game's own bullet gore handles them)
-        g_inv.invoke_void(vise::natives::ENTITY::CLEAR_ENTITY_LAST_DAMAGE_ENTITY, h);
 
 
         // What comes off:
@@ -1258,6 +1309,8 @@ void read_config()
     g_cfg.blood_pools = read_bool("BloodPools", true);
     g_cfg.blood_amount = int(read_float("BloodAmount", 6.f, 1.f, 20.f));
     g_cfg.dying = read_bool("DyingState", true);
+    g_cfg.spare_companions = read_bool("SpareCompanions", true);
+    g_cfg.spare_story = read_bool("SpareStoryCharacters", true);
     g_cfg.dying_level = int(read_float("DyingInjuryLevel", 5.f, 0.f, 6.f));
     g_cfg.slowmo_speed = read_float("KillSlowMoSpeed", .15f, .05f, .9f);
     g_cfg.slowmo_seconds = read_float("KillSlowMoSeconds", .65f, .1f, 3.f);
@@ -1334,6 +1387,8 @@ template <class W> void emit_config(W&& w)
     w("BloodPools", g_cfg.blood_pools ? "true" : "false");
     { char b[16]; std::snprintf(b, sizeof b, "%d", g_cfg.blood_amount); w("BloodAmount", b); }
     w("DyingState", g_cfg.dying ? "true" : "false");
+    w("SpareCompanions", g_cfg.spare_companions ? "true" : "false");
+    w("SpareStoryCharacters", g_cfg.spare_story ? "true" : "false");
     { char b[16]; std::snprintf(b, sizeof b, "%d", g_cfg.dying_level); w("DyingInjuryLevel", b); }
     f("KillSlowMoSpeed", g_cfg.slowmo_speed);
     f("KillSlowMoSeconds", g_cfg.slowmo_seconds);
@@ -1458,7 +1513,7 @@ struct MenuApi { // vise-menu public extension ABI v1
 };
 
 namespace menu {
-enum Row { IniApply, IniAlwaysApply, IniStopAsking, Enabled, Explosions, Vehicles, AnyHit, Share, Fatal, Dying, KillCam, CamRange, SlowSpeed, Cooldown,
+enum Row { IniApply, IniAlwaysApply, IniStopAsking, Enabled, Explosions, Vehicles, AnyHit, Share, Fatal, Dying, Spare, SpareStory, KillCam, CamRange, SlowSpeed, Cooldown,
            AdvLongFrom, AdvHold, AdvFreeze, AdvFly, CamFirst, CamLast = CamFirst + 5 * 5 - 1, Blood, Logging, IniMode, PartsOn, PartFirst,
            PartLast = PartFirst + 6, PresetFirst, PresetLast = PresetFirst + 2 * kPresets - 1, Count };
 // kill cam rows come in fives (on, advanced, approach, chance, length), in KillKind order
@@ -1507,6 +1562,8 @@ bool* flag(int row)
     case Dying: return &g_cfg.dying;
     case KillCam: return &g_cfg.kill_cam;
     case Blood: return &g_cfg.blood_pools;
+    case Spare: return &g_cfg.spare_companions;
+    case SpareStory: return &g_cfg.spare_story;
     case PartsOn: return &g_cfg.part_thresholds;
     case Logging: return &g_cfg.log;
     default: return nullptr;
@@ -1560,6 +1617,8 @@ std::array<std::string, Count> labels()
         l[CamFirst + 5 * k + 4] = b;
     }
     l[Blood] = "Blood pools where they land";
+    l[Spare] = "Spare your partner and companions";
+    l[SpareStory] = "Spare story characters";
     if (g_ini_pending) {
         l[IniApply] = "overkill.ini was edited: apply the changes now";
         l[IniAlwaysApply] = "   Apply now, and always apply edits from now on";
@@ -1629,6 +1688,8 @@ const char* describe(int row)
     case AdvFly: return "How fast the advanced kill cam flies from your view to the victim. Each press steps through x0.5, x0.75, x1, x1.5 and x2.";
     case CamRange: return "How far away a driving, explosion or bleed-out kill can be and still get the kill cam. Your gunshot kills (sniper kills too) count at any distance. Each press steps through 30, 60, 100, 200 and 500 m.";
     case KillCam: return "Your kills slow the game and cut to a camera on the victim as they die, then back to your view. Off: no slowdown and no camera. Choose below which kills set it off, basic or advanced, how often and for how long. Only while nothing else changes game speed.";
+    case Spare: return "On: your partner (Lucia or Jason, whoever you are not playing) and anyone in your group are left alone, like you: no cuts, no dying state, no bleeding out. They still take the game's own damage.";
+    case SpareStory: return "On: the game's story characters (its persistent, named cast) and anyone the game won't let be hurt are left alone: no cuts, no dying state, no bleeding out. Off: only the game's own rules protect them.";
     case Blood: return "Bodies that burst or lose a limb leave pools of blood on the floor where they land. Whole-body bursts leave the most (BloodAmount in overkill.ini).";
     default: return "Writes one line per burst (and per ignored big hit) to vise.log for tuning.";
     }
