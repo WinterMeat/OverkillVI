@@ -240,22 +240,6 @@ bool rd(uintptr_t addr, T& out)
     return addr > 0x10000 && safe_copy(&out, reinterpret_cast<const void*>(addr), sizeof(T));
 }
 
-uintptr_t find_image_base()
-{
-    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, GetCurrentProcessId());
-    if (snap == INVALID_HANDLE_VALUE) return 0;
-    MODULEENTRY32W e{};
-    e.dwSize = sizeof e;
-    uintptr_t found = 0;
-    for (BOOL ok = Module32FirstW(snap, &e); ok; ok = Module32NextW(snap, &e))
-        if (wcsstr(e.szModule, L"larp-image")) {
-            found = reinterpret_cast<uintptr_t>(e.modBaseAddr);
-            break;
-        }
-    CloseHandle(snap);
-    return found;
-}
-
 // ------------------------------------------------------------------ game ABI (1.0.2.1)
 
 namespace game {
@@ -307,11 +291,51 @@ bool matches(uintptr_t at, const uint8_t (&want)[N])
     return safe_copy(got, reinterpret_cast<const void*>(at), N) && std::memcmp(got, want, N) == 0;
 }
 
+bool signatures_match(uintptr_t base)
+{
+    return base && matches(base + ctor_rva, ctor_sig) && matches(base + execute_rva, execute_sig) &&
+           matches(base + mask_helper_rva, mask_sig) && matches(base + 0x033A8EDD, force_sig);
+}
 bool verify()
 {
-    available = g_base && matches(g_base + ctor_rva, ctor_sig) && matches(g_base + execute_rva, execute_sig) &&
-                matches(g_base + mask_helper_rva, mask_sig) && matches(g_base + 0x033A8EDD, force_sig);
+    available = signatures_match(g_base);
     return available;
+}
+
+// A mapped 64-bit image big enough to be the game, whose code is the code Overkill calls.
+bool is_game(uintptr_t base)
+{
+    uint16_t mz = 0, magic = 0;
+    uint32_t pe = 0, sig = 0, size = 0;
+    return rd(base, mz) && mz == IMAGE_DOS_SIGNATURE && rd(base + 0x3C, pe) && pe < 0x1000 && rd(base + pe, sig) &&
+           sig == IMAGE_NT_SIGNATURE && rd(base + pe + 24, magic) && magic == IMAGE_NT_OPTIONAL_HDR64_MAGIC &&
+           rd(base + pe + 24 + 56, size) && size > pool_rva && signatures_match(base);
+}
+
+// The game's image: larp and VODKA name it larp-image-*; other runtimes name it differently or map it without
+// the Windows loader, so failing that it is the image whose code matches.
+uintptr_t find_image_base()
+{
+    uintptr_t found = 0;
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, GetCurrentProcessId());
+    if (snap != INVALID_HANDLE_VALUE) {
+        MODULEENTRY32W e{};
+        e.dwSize = sizeof e;
+        for (BOOL ok = Module32FirstW(snap, &e); ok; ok = Module32NextW(snap, &e)) {
+            const auto base = reinterpret_cast<uintptr_t>(e.modBaseAddr);
+            if (wcsstr(e.szModule, L"larp-image")) { found = base; break; }
+            if (!found && is_game(base)) found = base;
+        }
+        CloseHandle(snap);
+    }
+    MEMORY_BASIC_INFORMATION m{};
+    for (uintptr_t at = 0x10000; !found && VirtualQuery(reinterpret_cast<const void*>(at), &m, sizeof m);) {
+        const auto base = reinterpret_cast<uintptr_t>(m.BaseAddress);
+        if (m.State == MEM_COMMIT && m.BaseAddress == m.AllocationBase && is_game(base)) found = base;
+        if (base + m.RegionSize <= at) break;
+        at = base + m.RegionSize;
+    }
+    return found;
 }
 
 struct Pool {
@@ -3100,7 +3124,7 @@ inline void ini_beside(HMODULE module, char* out, size_t size)
     WideCharToMultiByte(CP_ACP, 0, p.c_str(), -1, out, static_cast<int>(size), nullptr, nullptr);
 }
 
-// image_base 0: find larp-image-*.dll. Returns false (and logs why) if Overkill cannot run.
+// image_base 0: find the game's image. Returns false (and logs why) if Overkill cannot run.
 // bundled: a plugin that builds this file in. host_owns_timer: that host lifts the engine's minimum slowed step
 // itself, asking kill_cam_running(); otherwise the running copy does it.
 inline bool start(const vise_host_api_v1* host, uintptr_t image_base, const char* ini_path, bool bundled,
@@ -3114,7 +3138,7 @@ inline bool start(const vise_host_api_v1* host, uintptr_t image_base, const char
     if (GetFileAttributesA(g_ini) == INVALID_FILE_ATTRIBUTES) save_config();
     g_ini_seen = ini_stamp();
     const char* who = bundled ? "overkill (bundled)" : "overkill";
-    g_base = image_base ? image_base : find_image_base();
+    g_base = image_base ? image_base : game::find_image_base();
     if (!g_base) {
         logf(VISE_LOG_ERROR, "%s: game image not found; disabled", who);
         return false;
