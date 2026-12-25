@@ -100,6 +100,7 @@ struct Config {
     bool vehicles = true;
     bool gunshots = true;        // gunshots and any other cause
     float share = 0.5f;          // fraction of max health lost in one tick
+    float corpse_vehicle = .6f;  // a vehicle running over a corpse counts as this share of a person's health
     float explosion_radius = 8.f;
     float burst_radius = 3.f;     // explosion this close = direct hit, whole body goes
     bool fatal_cuts = true;     // head or burst: instant death; leg: drop and bleed out
@@ -1565,6 +1566,37 @@ std::string weapon_key(int w) { return std::string("Weapon.") + kWeapons[w].name
 
 // ------------------------------------------------------------------ detection
 
+// Tyre check: running over a corpse doesn't set the game's "damaged by a vehicle" mark, so a hit on it never showed.
+// When your car touches a corpse while moving, the body part nearest one of its wheels (within kTyreReach metres,
+// and not well above it, like a body on the roof) counts as run over.
+constexpr float kTyreReach = 0.9f;
+constexpr float kTyreAbove = 0.6f; // metres over the hub
+constexpr uint32_t kWheels[] = {joaat32("wheel_lf"), joaat32("wheel_rf"), joaat32("wheel_lr"), joaat32("wheel_rr"),
+                                joaat32("wheel_lm1"), joaat32("wheel_rm1")};
+const BonePart* part_under_wheel(const vise::NativeHandle& car, const vise::NativeHandle& ped, uint32_t& raw)
+{
+    vise::Vec3 wheels[6];
+    int n = 0;
+    for (uint32_t w : kWheels) if (bone_position(car, w, wheels[n])) ++n;
+    if (!n) {
+        static bool told = false;
+        if (g_cfg.log && !told) { told = true; logf(VISE_LOG_WARN, "overkill: tyre check: this vehicle has no wheel bones the game will name"); }
+        return nullptr;
+    }
+    const BonePart* best = nullptr;
+    float best_d = kTyreReach * kTyreReach;
+    for (uint32_t ref : kNearest) {
+        vise::Vec3 at{};
+        if (!bone_position(ped, ref, at)) continue;
+        for (int i = 0; i < n; ++i) {
+            if (at.z - wheels[i].z > kTyreAbove) continue;
+            const float dx = at.x - wheels[i].x, dy = at.y - wheels[i].y, d = dx * dx + dy * dy; // flat: the tyre sits on top
+            if (d < best_d) { best_d = d; best = part_of(ref); raw = ref; }
+        }
+    }
+    return best;
+}
+
 struct Tracked {
     uint32_t id = 0;        // pool id incl. generation; 0 = slot unused
     int32_t health = 0;
@@ -1613,6 +1645,7 @@ std::unordered_map<uint32_t, float> g_share;
 constexpr float kTypeShare[kTypes] = {.35f, .65f, .3f, .35f, 1.f, .5f, .6f, 1.f, .5f, 1.f, 1.f, .5f, .4f, 1.f, .6f, .2f};
 float corpse_share(const Source& s)
 {
+    if (s.type == TVehicle && !s.hash) return g_cfg.corpse_vehicle; // tyres over a corpse
     if (s.hash) if (auto it = g_share.find(s.hash); it != g_share.end()) return it->second;
     if (s.type != TLauncher && s.type != TThrown && s.hash) if (const float g = game_hit(s.hash); g > 0) return g;
     return kTypeShare[s.type];
@@ -1637,7 +1670,11 @@ Source hit_source(const vise::NativeHandle& ped, const vise::Vec3& at, bool blas
         if (auto w = vise::game::Weapon(g_inv).current_weapon(who)) s.hash = *w;
     s.type = weapon_type(s.hash);
     s.weapon = weapon_index(s.hash);
-    if (who_vehicle || (by_vehicle && s.type == TOther)) { s.type = TVehicle; s.weapon = -1; }
+    // Run over or rammed: the damager is the vehicle, or whoever drives it. What the driver holds (fists, a pistol)
+    // is not what hit them, and must not teach that weapon a vehicle's share.
+    const bool driven = by_vehicle && who_ped && g_inv.call<bool>(vise::natives::PED::IS_PED_IN_ANY_VEHICLE, who, false);
+    if (who_vehicle || driven) { s.type = TVehicle; s.weapon = -1; s.hash = 0; }
+    else if (by_vehicle && s.type == TOther) { s.type = TVehicle; s.weapon = -1; }
     else if (blast && s.type != TLauncher && s.type != TThrown) { s.type = TExplosion; s.weapon = -1; }
     return s;
 }
@@ -1649,6 +1686,15 @@ void scan()
     if (g_peds.size() < pool.capacity) g_peds.resize(pool.capacity);
 
     const auto player = vise::game::Player::local(g_inv).ped_handle();
+    vise::NativeHandle my_car{};
+    vise::Vec3 car_at{};
+    if (g_cfg.corpse_vehicle > 0 && player.valid() && g_inv.call<bool>(vise::natives::PED::IS_PED_IN_ANY_VEHICLE, player, false)) {
+        my_car = g_inv.call<vise::NativeHandle>(vise::natives::PED::GET_VEHICLE_PED_IS_USING, player, false);
+        if (my_car.valid() && g_inv.call<float>(vise::natives::ENTITY::GET_ENTITY_SPEED, my_car) > 1.0f)
+            car_at = g_inv.call<vise::Vec3>(vise::natives::ENTITY::GET_ENTITY_COORDS, my_car, true);
+        else
+            my_car = {};
+    }
     // Spawning, loading and reloading after a death set peds' health directly (150 down to 100, all at once):
     // health drops then are not damage. Hold off until a few seconds after the screen is back and you are alive.
     if (g_inv.call<bool>(vise::natives::DLC::GET_IS_LOADING_SCREEN_ACTIVE) ||
@@ -1701,7 +1747,7 @@ void scan()
 
         // A corpse loses no health, so a hit on it shows only as damage from a ped or a vehicle: it is cut by the same
         // tuning, counting the share of health that weapon takes off the living.
-        bool corpse = false;
+        bool corpse = false, tyre = false;
         if (drop <= 0) {
             if (now > 0 || t.dead_at <= 0 || g_time - t.dead_at < .5) continue;
             if (!t.corpse_ready) { // forget what killed them: only later hits count
@@ -1710,8 +1756,15 @@ void scan()
                 continue;
             }
             if (!g_inv.call<bool>(vise::natives::ENTITY::HAS_ENTITY_BEEN_DAMAGED_BY_ANY_PED, h) &&
-                !g_inv.call<bool>(vise::natives::ENTITY::HAS_ENTITY_BEEN_DAMAGED_BY_ANY_VEHICLE, h))
-                continue;
+                !g_inv.call<bool>(vise::natives::ENTITY::HAS_ENTITY_BEEN_DAMAGED_BY_ANY_VEHICLE, h)) {
+                if (!my_car.valid() || g_time < t.hold_until) continue;
+                const auto p = g_inv.call<vise::Vec3>(vise::natives::ENTITY::GET_ENTITY_COORDS, h, true);
+                const float dx = p.x - car_at.x, dy = p.y - car_at.y, dz = p.z - car_at.z;
+                if (dx * dx + dy * dy + dz * dz > 36.f) continue;
+                if (!g_inv.call<bool>(vise::natives::ENTITY::IS_ENTITY_TOUCHING_ENTITY, my_car, h)) continue;
+                if (g_inv.call<bool>(vise::natives::PED::IS_PED_IN_ANY_VEHICLE, h, false)) continue; // a dead passenger
+                tyre = true;
+            }
             corpse = true;
         }
         if (!corpse && drop < kSmallestHit * t.max_health) {
@@ -1733,11 +1786,13 @@ void scan()
         const bool by_vehicle = g_inv.call<bool>(vise::natives::ENTITY::HAS_ENTITY_BEEN_DAMAGED_BY_ANY_VEHICLE, h);
         const bool by_ped = g_inv.call<bool>(vise::natives::ENTITY::HAS_ENTITY_BEEN_DAMAGED_BY_ANY_PED, h);
         const bool by_object = g_inv.call<bool>(vise::natives::ENTITY::HAS_ENTITY_BEEN_DAMAGED_BY_ANY_OBJECT, h);
-        const Source src = hit_source(h, at, blast, by_vehicle, now <= 0 && !corpse);
+        Source src{};
+        if (tyre) { src.type = TVehicle; src.weapon = -1; src.hash = 0; src.dist = 0; }
+        else src = hit_source(h, at, blast, by_vehicle, now <= 0 && !corpse);
         g_inv.invoke_void(vise::natives::ENTITY::CLEAR_ENTITY_LAST_DAMAGE_ENTITY, h);
         if (corpse) drop = int32_t(corpse_share(src) * float(t.max_health) + .5f);
         else if (src.hash && (by_ped || by_vehicle)) g_share[src.hash] = float(drop) / float(t.max_health);
-        if (!blast && !by_vehicle && !by_ped && !by_object) {
+        if (!tyre && !blast && !by_vehicle && !by_ped && !by_object) {
             // health set by a script, or a short fall: nothing hit them
             if (g_cfg.log) logf(VISE_LOG_INFO, "overkill: %d of %d health gone with nothing hitting them -> ignored", drop, t.max_health);
             continue;
@@ -1749,7 +1804,11 @@ void scan()
         //  - a torso hit that clears the torso's threshold: nothing comes off, they go down to bleed out
         // Range falloff scales how much of the hit counts first.
         uint32_t raw_bone = 0;
-        const BonePart* part = hit_part(h, raw_bone);
+        const BonePart* part = tyre ? part_under_wheel(my_car, h, raw_bone) : hit_part(h, raw_bone);
+        if (tyre) {
+            t.hold_until = g_time + 0.4; // checked again in a moment, not every frame
+            if (!part) continue;        // touched by the body of the car, not a tyre
+        }
         const int tp = part && part->limb >= 0 ? part_kind(part->limb) : TpTorso;
         const Tune& tune = effective(src.type, src.weapon);
         const float strength = tune.strength(src.dist);
@@ -1770,8 +1829,8 @@ void scan()
         const uint64_t wanted = limbs;
         limbs &= ~t.cut; // what is already gone cannot come off again
         char by[96];
-        if (src.weapon >= 0) std::snprintf(by, sizeof by, "%s (%s, %.0f m%s)", kWeapons[src.weapon].name, kTypeNames[src.type], src.dist, corpse ? ", corpse" : "");
-        else std::snprintf(by, sizeof by, "%s (%.0f m%s)", kTypeNames[src.type], src.dist, corpse ? ", corpse" : "");
+        if (src.weapon >= 0) std::snprintf(by, sizeof by, "%s (%s, %.0f m%s)", kWeapons[src.weapon].name, kTypeNames[src.type], src.dist, tyre ? ", corpse under a tyre" : corpse ? ", corpse" : "");
+        else std::snprintf(by, sizeof by, "%s (%.0f m%s)", kTypeNames[src.type], src.dist, tyre ? ", corpse under a tyre" : corpse ? ", corpse" : "");
         if (!limbs) {
             const bool hurt = tp == TpTorso && hit >= tune.need[TpTorso];
             if (g_cfg.log) {
@@ -1850,6 +1909,7 @@ void read_config()
 {
     g_cfg.enabled = read_bool("Enabled", true);
     g_cfg.share = read_float("HealthShare", .5f, .05f, 1.f);
+    g_cfg.corpse_vehicle = read_float("CorpseVehicleHit", .6f, 0.f, 1.f);
     g_cfg.explosion_radius = read_float("ExplosionRadius", 8.f, 1.f, 50.f);
     g_cfg.burst_radius = read_float("DirectBlastRadius", 3.f, 0.f, 50.f);
     g_cfg.fatal_cuts = read_bool("FatalCuts", true);
@@ -1928,6 +1988,7 @@ template <class W> void emit_config(W&& w)
 {
     auto f = [&](const char* k, float v) { char b[32]; std::snprintf(b, sizeof b, "%.2f", v); w(k, b); };
     w("Enabled", g_cfg.enabled ? "true" : "false");
+    f("CorpseVehicleHit", g_cfg.corpse_vehicle);
     f("ExplosionRadius", g_cfg.explosion_radius);
     f("DirectBlastRadius", g_cfg.burst_radius);
     w("FatalCuts", g_cfg.fatal_cuts ? "true" : "false");

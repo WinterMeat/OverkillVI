@@ -138,6 +138,8 @@ that body part's threshold, the part comes off:
 | A hit on a hand, forearm, upper arm, foot, calf or thigh | That piece (and everything beyond it) |
 | A hit on the torso | Nothing; a big enough hit puts them into the dying state |
 
+Bodies that are already dead can be cut too: a corpse has no health left to lose, so a hit on it counts as the share of a person's health that weapon takes (for vehicles, `CorpseVehicleHit`). Driving over a body cuts the part under the wheel: the head too with Rockstar Weapons, while Realistic Weapons needs `CorpseVehicleHit` at 0.80 or more for heads. Hits from a vehicle always count as Vehicles, whatever the driver holds.
+
 Hits on fingers, toes or the face count as the nearest piece. A ped can lose more
 than one piece over several hits (a hand, then a leg); nothing comes off twice. The
 player is never affected.
@@ -334,6 +336,7 @@ Slots are kept in `overkill.ini` as `[preset1]` to `[preset3]`, so they can be c
 | (INI only) | `BloodAmount` | `6` | Pools for a whole-body burst (1 to 20); a single piece leaves fewer. |
 | (INI only) | `FullLimbs` | `true` | Bullets take the whole piece they hit, not a partial cut. |
 | (INI only) | `PostMortem` | `true` | Bullets can still cut bodies that have been dead a while. |
+| (INI only) | `CorpseVehicleHit` | `0.60` | Running over a body that is already dead: the vehicle's hit counts as this share of a person's health, checked against the Vehicles tuning. `0` turns it off. |
 | (INI only) | `ExplosionRadius` | `8.0` | How close an explosion must be to count, in metres. |
 | (INI only) | `DirectBlastRadius` | `3.0` | An explosion this close (in metres) tears the whole body apart. |
 | Log each burst | `Logging` | `false` | Writes one line per cut, per kill cam, per landing and per bleed-out to `vise.log`. |
