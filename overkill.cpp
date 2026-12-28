@@ -126,6 +126,8 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID)
         if (!GetModuleHandleW(L"vise_core.dll") && vh::api.load() && vh::api.scriptRegister && vh::api.scriptWait &&
             vh::api.nativeCall) {
             g_vh_mode = true;
+            if (vh::api.getGameBase) // the script starts too late for this
+                for (const auto& l : places::kLists) places::raise(reinterpret_cast<uintptr_t>(vh::api.getGameBase()), l);
             vh::api.scriptRegister(module, vh_script);
             if (vh::api.unloadHandlerRegister) vh::api.unloadHandlerRegister(module, vh_unload);
         }

@@ -18,3 +18,6 @@ distribute game executables or any extracted game data.
 ## Native gore switches
 
 The three switches Overkill turns on in the game's own dismemberment code (gunshot dismemberment chance, full limbs from gunshots, cuts long after death) were found by **Ridz** in **GoreVI**. Overkill writes them anew against the game's code; no GoreVI code is used.
+
+- **vise-menu** (MIT, letilav0; there credited to ACDevkit): how a plugin holds and polls the game's ped creation task,
+  used by `body_double.hpp` for player gore.
