@@ -61,8 +61,10 @@ void tick()
         if ((health <= 0 && !(s.sampled && s.seated)) ||
             !g_inv.call<bool>(vise::natives::PED::IS_PED_HUMAN, h)) { s.sampled = false; continue; }
         const bool is_player = player.valid() && same(h, player);
-        // Added collision injuries must not interfere with the named cast's mission state.
-        if (!is_player && spared(h, partner, player)) { s.sampled = false; continue; }
+        // Added collision injuries must not interfere with the named cast's mission state, nor a mission's own people.
+        // (Decided ahead of any crash, without asking who did it. Once against you, a mission's ped stays eligible, so this
+        // does not flip back and forth with combat.)
+        if (!is_player && spared(h, partner, player, false, "crash injuries")) { s.sampled = false; continue; }
         s.id = id; s.ped = h;
         const bool in_seat = seated(h);
         if (s.seated && !in_seat && g_cfg.log) logf(VISE_LOG_INFO, "overkill: ped left vehicle; subsequent contacts use outside impact handling");

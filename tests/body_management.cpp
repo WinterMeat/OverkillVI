@@ -4,7 +4,10 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <iterator>
+#include <cstring>
 #include <type_traits>
+#include <unordered_map>
 #include <vector>
 
 namespace vise {
@@ -18,9 +21,11 @@ namespace DLC { enum { GET_IS_LOADING_SCREEN_ACTIVE = 40 }; }
 namespace GRAPHICS { enum { REMOVE_DECALS_IN_RANGE = 50, REMOVE_PARTICLE_FX_IN_RANGE }; }
 namespace ENTITY {
 enum { GET_ENTITY_HEALTH, IS_ENTITY_A_MISSION_ENTITY, SET_ENTITY_AS_MISSION_ENTITY,
-       IS_ENTITY_ON_SCREEN, GET_ENTITY_CAN_BE_DAMAGED, GET_ENTITY_COORDS };
+       IS_ENTITY_ON_SCREEN, GET_ENTITY_CAN_BE_DAMAGED, GET_ENTITY_COORDS, GET_ENTITY_SCRIPT,
+       _GET_ENTITY_MOST_RECENT_DAMAGER, IS_ENTITY_A_VEHICLE, CLEAR_ENTITY_LAST_DAMAGE_ENTITY };
 }
-namespace PED { enum { IS_PED_HUMAN = 20 }; }
+namespace PED { enum { IS_PED_HUMAN = 20, GET_RELATIONSHIP_BETWEEN_PEDS, IS_PED_IN_COMBAT, GET_VEHICLE_PED_IS_USING }; }
+namespace SCRIPT { enum { GET_ID_OF_THIS_THREAD = 60, GET_NAME_OF_SCRIPT_WITH_THIS_ID }; }
 namespace PERSCHAR { enum { _GET_PERSCHAR_INDEX_FROM_PED_INDEX = 30 }; }
 }
 }
@@ -28,10 +33,15 @@ struct FakePed {
     bool exists = true, mission = false, story = false, companion = false;
     bool damageable = true, human = true, on_screen = true;
     int health = 100, alpha = 255, group = 0;
+    int owner = 0; bool hates_you = false, you_hate = false, fighting_you = false; // owning script thread, how you get on
+    uint64_t damager = 0; // who hurt them last (a handle; 100 and up are cars)
+    int cleared = 0;      // CLEAR_ENTITY_LAST_DAMAGE_ENTITY on them
     bool bleeding = false; float x = 0;
 };
 std::vector<FakePed> peds;
 vise::NativeHandle local_player{};
+int our_thread = 0; // the script thread Overkill's natives run on
+uint64_t players_car = 0;
 FakePed& ped(vise::NativeHandle h) { return peds.at(size_t(h.lo - 1)); }
 bool is_bleeding(const vise::NativeHandle& h) { return ped(h).bleeding; }
 bool loading = false;
@@ -45,12 +55,26 @@ double g_time = 100, g_settle_until = 0;
 constexpr int VISE_LOG_INFO = 0;
 void logf(int, const char*, ...) {}
 struct Invoker {
-    template<class T> T call(int) { return T(loading); }
-    template<class T> T call(int, vise::NativeHandle h, bool) { return {ped(h).x, 0, 0}; }
+    template<class T> T call(int n) { return n == vise::natives::SCRIPT::GET_ID_OF_THIS_THREAD ? T(our_thread) : T(loading); }
+    template<class T> T call(int, int32_t) { return T(0xE37E6C8Fu); } // GET_NAME_OF_SCRIPT_WITH_THIS_ID: "Buddy?"
+    void invoke_void(int, vise::NativeHandle h) { ++ped(h).cleared; } // CLEAR_ENTITY_LAST_DAMAGE_ENTITY
+    template<class T> T call(int n, vise::NativeHandle a, vise::NativeHandle b) {
+        using namespace vise::natives;
+        const bool to_you = b.lo == local_player.lo, from_you = a.lo == local_player.lo;
+        if (n == PED::IS_PED_IN_COMBAT) return T(to_you && ped(a).fighting_you);
+        if (n != PED::GET_RELATIONSHIP_BETWEEN_PEDS) std::abort();
+        return T(to_you ? (ped(a).hates_you ? 5 : 3) : from_you ? (ped(b).you_hate ? 5 : 3) : 3);
+    }
+    template<class T> T call(int, vise::NativeHandle h, bool) {
+        if constexpr (std::is_same_v<T, vise::NativeHandle>) return {players_car, 0}; // GET_VEHICLE_PED_IS_USING
+        else return {ped(h).x, 0, 0};
+    }
     void invoke_void(int what, const vise::Vec3& at, float range) { cleaned.push_back({what, at.x, range}); }
     template<class T> T call(int n, vise::NativeHandle h) {
+        if (n == vise::natives::ENTITY::IS_ENTITY_A_VEHICLE) return T(h.lo >= 100);
         auto& p = ped(h);
         if constexpr (std::is_same_v<T, vise::NativeHandle>) {
+            if (n == vise::natives::ENTITY::_GET_ENTITY_MOST_RECENT_DAMAGER) return {p.damager, 0};
             return p.story ? vise::NativeHandle{999, 0} : vise::NativeHandle{};
         } else {
             using namespace vise::natives;
@@ -59,6 +83,7 @@ struct Invoker {
             case ENTITY::IS_ENTITY_A_MISSION_ENTITY: return T(p.mission);
             case ENTITY::IS_ENTITY_ON_SCREEN: return T(p.on_screen);
             case ENTITY::GET_ENTITY_CAN_BE_DAMAGED: return T(p.damageable);
+            case ENTITY::GET_ENTITY_SCRIPT: return T(p.owner);
             case PED::IS_PED_HUMAN: return T(p.human);
             default: std::abort();
             }
@@ -124,7 +149,8 @@ void expect(bool ok, const char* scenario) {
 void reset(int count, bool damageable = true) {
     peds.assign(count, FakePed{});
     for (auto& p : peds) { p.health = 0; p.damageable = damageable; }
-    g_cfg = {}; g_time = 100; g_settle_until = 0; local_player = {};
+    g_cfg = {}; g_time = 100; g_settle_until = 0; local_player = {}; our_thread = 0; players_car = 0;
+    g_owned.clear(); g_self_thread = -1; g_owned_pruned = 0;
     bodies::g_bodies.clear(); bodies::g_next = 0;
     places::others = -1; bodies::g_low = false; bodies::g_you_died = false; cleaned.clear(); loading = false;
 }
@@ -218,7 +244,74 @@ int main() {
     reset(3, false); local_player = {1, 0}; peds[0].health = 100;
     peds[0].group = 7; peds[1].group = 7; peds[2].mission = true;
     expect(!spared({2, 0}), "a random ped sharing the player group is not treated as the companion");
-    expect(!spared({3, 0}), "mission ownership alone does not protect a random ped from gore");
+    expect(!spared({3, 0}), "the mission flag alone, with no script owning them, does not protect a random ped from gore");
     expect(spared({1, 0}), "the player remains protected");
+
+    // mission characters ("Buddy?": Kyle is the job's own ped, not a persistent character): 1 you, 2 Kyle, 3 a mission
+    // enemy who hates you, 4 one you hate, 5 one fighting you, 6 a body Overkill took over, 7 a passer-by. Handle 50
+    // is someone else (the police), 100 a car.
+    auto mission = [&] {
+        reset(7); local_player = {1, 0}; our_thread = 9;
+        for (auto& p : peds) { p.health = 100; p.damager = 50; }
+        for (int i = 1; i < 5; ++i) { peds[i].owner = 42; peds[i].mission = true; }
+        peds[2].hates_you = peds[3].you_hate = peds[4].fighting_you = true; peds[5].owner = 9; peds[5].mission = true;
+    };
+    mission();
+    expect(spared({2, 0}), "shot by someone else, a mission's ped who is not against you is spared (Kyle and the police)");
+    expect(!spared({3, 0}) && !spared({4, 0}), "a mission's enemy is not, whichever side the hatred is set on");
+    expect(!spared({5, 0}), "nor is a mission's ped who is fighting you");
+    expect(!spared({6, 0}), "a ped owned by the thread Overkill runs on (a body it took over) is not a mission's");
+    expect(!spared({7, 0}), "a passer-by no script owns is not spared");
+    peds[1].damager = 1; g_time += 1;
+    expect(!spared({2, 0}), "your own hit on a mission's ped cuts as anywhere (a target you take out)");
+    expect(spared({2, 0}, {}, {}, false), "asked ahead of any hit (who bleeds out, crash injuries), it is still left alone");
+    peds[1].damager = 100; players_car = 100;
+    expect(!spared({2, 0}), "so does your car running them over");
+    players_car = 0;
+    expect(spared({2, 0}), "someone else's car does not");
+
+    mission(); expect(!spared({5, 0}), "an enemy is seen fighting you");
+    peds[4].fighting_you = false; peds[4].health = 0; g_time += 1;
+    expect(!spared({5, 0}), "enemy fighting you, then killed by someone else: still cut, body too");
+    mission(); expect(!spared({5, 0}), "an enemy is seen fighting you again");
+    peds[4].fighting_you = false; peds[4].health = 20; g_time += 1;
+    expect(!spared({5, 0}), "enemy down and writhing, no longer fighting: still cut");
+    owned_forget({5, 0}); g_time += 1;
+    expect(spared({5, 0}), "another ped in that slot starts with a clean slate");
+
+    mission(); expect(spared({2, 0}), "Kyle alive");
+    peds[1].health = 0; g_time += 1;
+    expect(spared({2, 0}), "Kyle killed by the police: his body is left alone");
+    peds[1].damager = 1;
+    expect(!spared({2, 0}), "a body you shoot is cut");
+
+    mission(); local_player = {}; g_time += 1;
+    expect(spared({2, 0}) && !spared({6, 0}) && !spared({7, 0}), "no player to compare with: an owned ped stays protected, nobody else is");
+    g_cfg.log = true; local_player = {1, 0}; g_time += 1;
+    expect(spared({2, 0}, {}, {}, true, "wound") && !spared({4, 0}, {}, {}, false, "crash injuries"), "the logged paths answer the same");
+
+    // the records a mission's ped kept (A1): Kyle's body, still owned, then let go (owner 0) with no new hit
+    mission(); peds[1].health = 0; bool kept = false;
+    if (spared({2, 0})) kept = true; // as the scan does when it leaves the records in place
+    peds[1].owner = 0; g_time += 1;
+    expect(!spared({2, 0}) && drop_kept_records(kept, {2, 0}, {1, 0}) && !kept && peds[1].cleared == 1,
+           "Kyle's body let go by the mission, no new hit: old records cleared and the pass skipped, no cut");
+    expect(!drop_kept_records(kept, {2, 0}, {1, 0}) && peds[1].cleared == 1, "only once");
+    kept = true; peds[1].damager = 1;
+    expect(!drop_kept_records(kept, {2, 0}, {1, 0}) && !kept && peds[1].cleared == 1, "your own new hit is not skipped");
+    expect(stale_records(true, false) && !stale_records(true, true) && !stale_records(false, false), "stale only when kept and not yours");
+
+    // a body keeps what was seen (A2): the scan looks at every tracked ped, the dead too, so it is not forgotten
+    mission(); expect(!spared({5, 0}), "an enemy is seen fighting you once more");
+    peds[4].fighting_you = false; peds[4].health = 0;
+    for (int s = 0; s < 12; ++s) { g_time += 1; owned_tick(); owned_watch({5, 0}, {1, 0}); }
+    expect(!spared({5, 0}), "twelve seconds after death, hit by someone else: the enemy's body is still cut");
+    for (int s = 0; s < 12; ++s) { g_time += 1; owned_tick(); }
+    expect(g_owned.find({5, 0}) == g_owned.end(), "a ped the scan no longer sees is forgotten");
+
+    { int reads = 0; auto max9000 = [&] { ++reads; return 9000; };
+      expect(follow_max_health(100, 100, 9000, max9000) == 9000 && reads == 1, "Kyle raised to 9000 after he appears: max health read again");
+      expect(follow_max_health(9000, 9000, 8700, max9000) == 9000 && reads == 1, "a hit does not read it");
+      expect(follow_max_health(0, 0, 150, [] { return 0; }) == 150, "no max health known: the health seen"); }
     return failures ? 1 : 0;
 }

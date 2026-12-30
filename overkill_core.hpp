@@ -1900,6 +1900,8 @@ struct Tracked {
     double by_player = -100;   // when you last hurt them
     double next_may = 0;       // when the scan next works out whether they may bleed out instead of dying at once
     double watched = -100;     // you: when the scan last looked at your health
+    bool kept_records = false; // a mission's ped: its damage records were left in place (see drop_kept_records)
+    double owned_wait = 0;     // a mission's body, left alone: its records stay, so it is looked at again only then
     bool corpse_ready = false; // damage from before the death has been cleared: later hits are hits on the corpse
 };
 std::vector<Tracked> g_peds;
@@ -1934,12 +1936,165 @@ bool is_spared_companion(const vise::NativeHandle& h, vise::NativeHandle partner
     if (!partner.valid()) partner = vise::game::Protagonist(g_inv).get_partner_ped();
     return partner.valid() && h.lo == partner.lo && h.hi == partner.hi;
 }
-// Only the player, the companion and actual story characters are protected from Overkill's gore.
-bool spared(const vise::NativeHandle& h, vise::NativeHandle partner = {}, vise::NativeHandle player = {})
+// Mission characters: people a running game script (a mission, a Strangers and Freaks job) owns and needs. Kyle in
+// "Buddy?" is one: the job's own ped (not a persistent character, and damageable), who has to live through the police
+// shooting at him while you hide. A police head shot that came off as a lost head failed the job every time.
+// They are left alone only from damage someone else does, and only while they have never been against you:
+// - owner: the script thread that owns the ped (GET_ENTITY_SCRIPT, 0: none), the way scripts test it themselves.
+//   Ownership is broad (238 scripts claim peds, ambient events and compounds among them), hence the rest.
+// - self: the thread Overkill's natives run on (VISE runs plugins inside one game script). What it owns was made or
+//   taken over by mods, like bodies kept from the game's clean-up or peds other mods spawn: not a mission's.
+// - against you: they hated you either way round (relationship 5) or fought you while alive. That is the relationship
+//   and combat half of the threat test in the game's gamemodes script (which also counts law factions; this does not).
+//   Looked at while they live and kept until the ped is gone: an enemy who dies, or goes down writhing, stays eligible.
+// - by you: the most recent damage was yours or your vehicle's (_GET_ENTITY_MOST_RECENT_DAMAGER). Your own hits count
+//   as anywhere else: a target you take out, a guard you shoot, a body you shoot again.
+constexpr int32_t kRelHate = 5;
+constexpr double kOwnedLook = .25; // seconds between looks at a ped's owner and how it stands with you
+inline bool hostile_to_you(int32_t they_to_you, int32_t you_to_them, bool fighting_you)
 {
+    return they_to_you == kRelHate || you_to_them == kRelHate || fighting_you;
+}
+inline bool mission_owned(int32_t owner, int32_t self) { return owner != 0 && owner != self; }
+inline bool mission_spared(int32_t owner, int32_t self, bool against_you, bool by_you)
+{
+    return mission_owned(owner, self) && !against_you && !by_you;
+}
+struct Owned {
+    int32_t owner = 0;                        // the script thread that owns them (0: none)
+    int32_t they_to_you = 0, you_to_them = 0; // relationships when last looked at
+    bool fighting_you = false;
+    bool against_you = false;                 // has been against you while alive: kept while the ped is around
+    bool by_you = false;                      // the last damage judged was yours (for the log)
+    double next = 0, seen = 0;
+    int8_t said[2] = {-1, -1};                // the verdict last logged where it is only logged when it changes
+                                              // ([0]: asked about a hit, [1]: asked ahead of any hit)
+};
+// One look at a living script's ped: once against you, always.
+inline void note_against(Owned& o, bool alive, int32_t they_to_you, int32_t you_to_them, bool fighting_you)
+{
+    o.they_to_you = they_to_you;
+    o.you_to_them = you_to_them;
+    o.fighting_you = fighting_you;
+    if (alive && hostile_to_you(they_to_you, you_to_them, fighting_you)) o.against_you = true;
+}
+// Health went up (a script raised it, as "Buddy?" does to Kyle after he appears, or healing): the max health may have
+// changed with it, and hits are measured against it.
+template <class ReadMax> int32_t follow_max_health(int32_t max_health, int32_t before, int32_t now, ReadMax read)
+{
+    if (now > before) return (std::max)((std::max)(int32_t(read()), now), int32_t(1));
+    return max_health > 0 ? max_health : (std::max)(now, int32_t(1));
+}
+struct HandleHash {
+    size_t operator()(const vise::NativeHandle& h) const noexcept { return size_t(h.lo ^ (h.hi * 0x9E3779B97F4A7C15ull)); }
+};
+struct HandleSame {
+    bool operator()(const vise::NativeHandle& a, const vise::NativeHandle& b) const noexcept { return a.lo == b.lo && a.hi == b.hi; }
+};
+std::unordered_map<vise::NativeHandle, Owned, HandleHash, HandleSame> g_owned;
+int32_t g_self_thread = -1; // the thread Overkill runs on, read once per scan (-1: not yet)
+double g_owned_pruned = 0;
+int32_t self_thread()
+{
+    if (g_self_thread < 0) g_self_thread = g_inv.call<int32_t>(vise::natives::SCRIPT::GET_ID_OF_THIS_THREAD);
+    return g_self_thread;
+}
+// Each scan: the thread is read again, and peds not seen for a while are forgotten.
+void owned_tick()
+{
+    g_self_thread = -1;
+    if (g_time < g_owned_pruned) return;
+    g_owned_pruned = g_time + 5;
+    for (auto it = g_owned.begin(); it != g_owned.end();) it = g_time - it->second.seen > 5 ? g_owned.erase(it) : std::next(it);
+}
+// A slot holds another ped now: what was known about the one before goes.
+void owned_forget(const vise::NativeHandle& h)
+{
+    if (h.valid()) g_owned.erase(h);
+}
+// Who owns a ped and whether it has turned against you, looked at every kOwnedLook seconds.
+Owned& owned_watch(const vise::NativeHandle& h, const vise::NativeHandle& player)
+{
+    Owned& o = g_owned[h];
+    o.seen = g_time;
+    if (g_time < o.next) return o;
+    o.next = g_time + kOwnedLook;
+    o.owner = g_inv.call<int32_t>(vise::natives::ENTITY::GET_ENTITY_SCRIPT, h);
+    if (!mission_owned(o.owner, self_thread()) || !player.valid()) return o;
+    if (g_inv.call<int32_t>(vise::natives::ENTITY::GET_ENTITY_HEALTH, h) <= 0) return o; // the dead keep what they were
+    note_against(o, true, g_inv.call<int32_t>(vise::natives::PED::GET_RELATIONSHIP_BETWEEN_PEDS, h, player),
+                 g_inv.call<int32_t>(vise::natives::PED::GET_RELATIONSHIP_BETWEEN_PEDS, player, h),
+                 g_inv.call<bool>(vise::natives::PED::IS_PED_IN_COMBAT, h, player));
+    return o;
+}
+// The most recent damage was yours, or your vehicle's.
+bool hurt_by_you(const vise::NativeHandle& h, const vise::NativeHandle& player)
+{
+    const auto who = g_inv.call<vise::NativeHandle>(vise::natives::ENTITY::_GET_ENTITY_MOST_RECENT_DAMAGER, h);
+    if (!who.valid() || !player.valid()) return false;
+    if (who.lo == player.lo && who.hi == player.hi) return true;
+    if (!g_inv.call<bool>(vise::natives::ENTITY::IS_ENTITY_A_VEHICLE, who)) return false;
+    const auto car = g_inv.call<vise::NativeHandle>(vise::natives::PED::GET_VEHICLE_PED_IS_USING, player, false);
+    return car.valid() && car.lo == who.lo && car.hi == who.hi;
+}
+// A mission's ped whose damage records Overkill left in place while it was spared (kept). Once it is not spared and the
+// damage is not yours (the mission let them go, owner 0), those records are old: they are cleared and the pass skips it,
+// so an old hit can't cut it now.
+inline bool stale_records(bool kept, bool by_you) { return kept && !by_you; }
+bool drop_kept_records(bool& kept, const vise::NativeHandle& h, const vise::NativeHandle& player)
+{
+    if (!kept) return false;
+    kept = false;
+    if (!stale_records(true, hurt_by_you(h, player))) return false;
+    g_inv.invoke_void(vise::natives::ENTITY::CLEAR_ENTITY_LAST_DAMAGE_ENTITY, h);
+    if (g_cfg.log) logf(VISE_LOG_INFO, "overkill: records kept while a mission had this ped cleared (no longer spared, not your damage)");
+    return true;
+}
+// A mission's ped left alone from this damage. judge_damager false: decided ahead of any hit, from whatever comes.
+// With no player to compare with (loading), an owned ped that has not been against you is left alone.
+bool is_mission_character(const vise::NativeHandle& h, const vise::NativeHandle& player, bool judge_damager = true)
+{
+    Owned& o = owned_watch(h, player);
+    o.by_you = false;
+    if (!mission_owned(o.owner, self_thread()) || o.against_you) return false;
+    if (judge_damager) o.by_you = hurt_by_you(h, player);
+    return mission_spared(o.owner, self_thread(), o.against_you, o.by_you);
+}
+// One log line about a script's ped (nothing for peds no script owns): where it was asked, what was known, the verdict.
+void log_owned(const char* where, const vise::NativeHandle& h, bool spared_now, int32_t drop = -1, int32_t max_health = -1)
+{
+    if (!g_cfg.log) return;
+    const auto it = g_owned.find(h);
+    if (it == g_owned.end() || it->second.owner == 0) return;
+    const Owned& o = it->second;
+    char health[48] = "";
+    if (drop >= 0) std::snprintf(health, sizeof health, "%d of %d health off ", drop, max_health);
+    // the owning program's hash ("Buddy?" is 0xE37E6C8F): GET_NAME_OF_SCRIPT_WITH_THIS_ID, a u32 (handler 0x445E410)
+    const uint32_t script = g_inv.call<uint32_t>(vise::natives::SCRIPT::GET_NAME_OF_SCRIPT_WITH_THIS_ID, o.owner);
+    logf(VISE_LOG_INFO, "overkill: %s: %sa script's ped (script thread %d = 0x%08X, ours %d, relationship %d/%d, fighting you %d, "
+         "against you %d, last damage yours %d) -> %s", where, health, o.owner, script, self_thread(), o.they_to_you, o.you_to_them,
+         o.fighting_you ? 1 : 0, o.against_you ? 1 : 0, o.by_you ? 1 : 0, spared_now ? "spared" : "eligible");
+}
+bool g_spared_by_mission = false; // the last ped spared() let off was let off as a mission character
+// Only the player, the companion, actual story characters and mission characters are protected from Overkill's gore.
+// judge_damager false: asked ahead of any hit (who bleeds out, crash injuries). where: logged as that for script peds;
+// a "wound" (5% of max health or more) every time, anything else only when the answer changes.
+bool spared(const vise::NativeHandle& h, vise::NativeHandle partner = {}, vise::NativeHandle player = {}, bool judge_damager = true,
+            const char* where = nullptr)
+{
+    g_spared_by_mission = false;
     if (!player.valid()) player = vise::game::Player::local(g_inv).ped_handle();
     if (player.valid() && h.lo == player.lo && h.hi == player.hi) return true;
-    return is_persistent(h) || is_spared_companion(h, partner);
+    if (is_persistent(h) || is_spared_companion(h, partner)) return true;
+    g_spared_by_mission = is_mission_character(h, player, judge_damager);
+    if (where && g_cfg.log) {
+        Owned& o = g_owned[h];
+        const int8_t verdict = g_spared_by_mission ? 1 : 0;
+        int8_t& said = o.said[judge_damager ? 0 : 1];
+        if (std::strcmp(where, "wound") == 0 || said != verdict) log_owned(where, h, g_spared_by_mission);
+        said = verdict;
+    }
+    return g_spared_by_mission;
 }
 
 // What hurt a ped: the weapon's type and listed weapon (or vehicle, explosion), and how far away it was.
@@ -2606,6 +2761,7 @@ void scan()
     game::Pool pool{};
     if (!game::read_pool(pool)) return;
     if (g_peds.size() < pool.capacity) g_peds.resize(pool.capacity);
+    owned_tick();
 
     const auto player = vise::game::Player::local(g_inv).ped_handle();
     // Spawning, loading and reloading after a death set peds' health directly (150 down to 100, all at once):
@@ -2632,6 +2788,7 @@ void scan()
         vise::NativeHandle h{};
         if (t.id != id) { // new ped in this slot
             mortal::forget(i);
+            owned_forget(t.self);
             t = Tracked{};
             t.id = id;
             t.seen_at = g_time;
@@ -2655,10 +2812,12 @@ void scan()
         if (t.skip && !lead) { mortal::forbid(i); continue; }
 
         int32_t now = g_inv.call<int32_t>(vise::natives::ENTITY::GET_ENTITY_HEALTH, h);
+        // who owns them and whether they turned against you (every .25 s), the dead too: what was seen stays with the body
+        if (!lead) owned_watch(h, player);
         if (g_time >= t.next_may) { // who bleeds out instead of dying on the spot (not in a car, where nobody can go down)
             t.next_may = g_time + .25;
             const bool may = g_cfg.fatal_cuts && now > 0 && !loading && !vehicle_impacts::seated(h) &&
-                             (lead ? player_gore::mode() == player_gore::LikeNpcs : !spared(h, partner, player));
+                             (lead ? player_gore::mode() == player_gore::LikeNpcs : !spared(h, partner, player, false, "bleed-out decision"));
             mortal::allow(i, may, is_bleeding(h), GetTickCount());
         }
         const bool mortal_blow = mortal::take(i) && now > 0; // would have killed them, and will
@@ -2687,8 +2846,9 @@ void scan()
             t.corpse_ready = false;
         }
         if (now > 0) t.dead_at = 0;
+        t.max_health = follow_max_health(t.max_health, t.health, now,
+                                         [&] { return g_inv.call<int32_t>(vise::natives::ENTITY::GET_ENTITY_MAX_HEALTH, h); });
         t.health = now;
-        if (t.max_health <= 0) t.max_health = (std::max)(now, 1);
         if ((t.cut & game::burst_mask) == game::burst_mask) continue; // nothing left to take
         const bool last_blow = lead && player_gore::mode() == player_gore::OnDeath; // only the hit that kills counts, and in full
         // a copy only once it is getting serious: a tap or a scratch is none (a cut asks for one by itself)
@@ -2700,11 +2860,13 @@ void scan()
         bool corpse = false;
         if (drop <= 0) {
             if (now > 0 || t.dead_at <= 0 || g_time - t.dead_at < .5) continue;
-            if (!t.corpse_ready) { // forget what killed them: only later hits count
-                g_inv.invoke_void(vise::natives::ENTITY::CLEAR_ENTITY_LAST_DAMAGE_ENTITY, h);
+            if (!t.corpse_ready) { // forget what killed them: only later hits count (a mission's own records stay)
+                if (!lead && is_mission_character(h, player)) t.kept_records = true;
+                else g_inv.invoke_void(vise::natives::ENTITY::CLEAR_ENTITY_LAST_DAMAGE_ENTITY, h);
                 t.corpse_ready = true;
                 continue;
             }
+            if (g_time < t.owned_wait) continue;
             if (!g_inv.call<bool>(vise::natives::ENTITY::HAS_ENTITY_BEEN_DAMAGED_BY_ANY_PED, h) &&
                 !g_inv.call<bool>(vise::natives::ENTITY::HAS_ENTITY_BEEN_DAMAGED_BY_ANY_VEHICLE, h))
                 continue;
@@ -2725,17 +2887,27 @@ void scan()
                 g_inv.call<bool>(vise::natives::ENTITY::IS_ENTITY_A_PED, who) && !g_inv.call<bool>(vise::natives::PED::IS_PED_HUMAN, who))
                 note_animal(t, h, who);
             if (who.valid() && now > 0) wounded(h, now);
-            // too small to matter: forget who did it, so an old hit can't vouch for a later health change
-            g_inv.invoke_void(vise::natives::ENTITY::CLEAR_ENTITY_LAST_DAMAGE_ENTITY, h);
+            // too small to matter: forget who did it, so an old hit can't vouch for a later health change (but a
+            // mission's ped keeps its records: its script may read them)
+            if (!lead && is_mission_character(h, player)) t.kept_records = true;
+            else g_inv.invoke_void(vise::natives::ENTITY::CLEAR_ENTITY_LAST_DAMAGE_ENTITY, h);
             continue;
         }
         if (g_time < t.hold_until) continue; // a bite cut it just now: not cut twice
         if ((lead ? loading : settling) || g_time - t.seen_at < 3.0) continue; // just spawned or reloaded: health being set, not damage
         if (!lead && spared(h, partner, player)) {
+            if (g_spared_by_mission) { // its records stay: the mission's script may read them
+                t.kept_records = true;
+                if (corpse) t.owned_wait = g_time + .25; // still damaged by someone: looked at again in a moment, quietly
+                else log_owned("hit", h, true, drop, t.max_health);
+                continue;
+            }
             if (g_cfg.log && !corpse) logf(VISE_LOG_INFO, "overkill: %d of %d health off your partner, a companion or a story character -> spared", drop, t.max_health);
             g_inv.invoke_void(vise::natives::ENTITY::CLEAR_ENTITY_LAST_DAMAGE_ENTITY, h);
             continue;
         }
+        if (!lead && drop_kept_records(t.kept_records, h, player)) continue; // old records from while a mission had them
+        if (!lead) log_owned(corpse ? "hit on a body" : "hit", h, false, drop, t.max_health); // a script's ped, not spared
 
         // find out what did it, and with what
         const auto at = g_inv.call<vise::Vec3>(vise::natives::ENTITY::GET_ENTITY_COORDS, h, true);
@@ -4704,6 +4876,7 @@ int64_t bite_here(const vise::NativeHandle& ped, const vise::NativeHandle& attac
     if (id == game::invalid_ped) return 0;
     Tracked& t = g_peds[index];
     if (t.id != id) { // not seen by the scan yet
+        owned_forget(t.self);
         t = Tracked{};
         t.id = id;
         t.max_health = g_inv.call<int32_t>(vise::natives::ENTITY::GET_ENTITY_MAX_HEALTH, ped);

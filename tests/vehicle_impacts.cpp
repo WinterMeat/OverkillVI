@@ -22,7 +22,7 @@ struct Config { bool log=false,world_impact_damage=true,exit_momentum=true; floa
 double g_time=1,g_settle_until=0;
 struct Fake { bool inside=true,collided=false,ped_collided=false,ragdoll=false,struck=false; int exit_requests=0,flag_writes=0,pushes=0,damage_calls=0,damage=0,health=200; float body=1000,scale=1; vise::Vec3 car{25,0,0},ped{25,0,0}; } fake;
 uint32_t joaat32(const char*) { return 0; }
-bool spared(vise::NativeHandle,vise::NativeHandle,vise::NativeHandle) { return false; }
+bool spared(vise::NativeHandle,vise::NativeHandle,vise::NativeHandle,bool=true,const char* =nullptr) { return false; }
 struct Invoker {
  template<class T,class... A> T call(uint64_t hash,A... a) {
   using namespace vise::natives;

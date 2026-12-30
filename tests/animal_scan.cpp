@@ -118,7 +118,16 @@ bool bone_position(const vise::NativeHandle& ped,uint32_t bone,vise::Vec3& at) {
 const BonePart* hit_part(vise::NativeHandle,uint32_t& bone) {
  static BonePart hits[16]; bone=uint32_t(fake.limb+1); BonePart& part=hits[bone]; part={bone,fake.limb,"test part"}; return &part;
 }
-bool spared(vise::NativeHandle,vise::NativeHandle={},vise::NativeHandle={}) { return fake.protected_ped; }
+bool spared(vise::NativeHandle,vise::NativeHandle={},vise::NativeHandle={},bool=true,const char* =nullptr) { return fake.protected_ped; }
+// mission characters (overkill_core.hpp): nobody here is a script's
+bool g_spared_by_mission=false;
+void owned_tick() {}
+void owned_forget(const vise::NativeHandle&) {}
+void owned_watch(const vise::NativeHandle&,const vise::NativeHandle&) {}
+bool drop_kept_records(bool& kept,const vise::NativeHandle&,const vise::NativeHandle&) { kept=false; return false; }
+bool is_mission_character(const vise::NativeHandle&,const vise::NativeHandle&,bool=true) { return false; }
+void log_owned(const char*,const vise::NativeHandle&,bool,int32_t=-1,int32_t=-1) {}
+template<class R> int32_t follow_max_health(int32_t m,int32_t,int32_t now,R) { return m>0?m:(std::max)(now,int32_t(1)); }
 bool is_bleeding(vise::NativeHandle) { return fake.down; }
 void wounded(vise::NativeHandle,int) { ++fake.wounds; }
 void start_bleeding(vise::NativeHandle,const char*) { ++fake.bled; }
