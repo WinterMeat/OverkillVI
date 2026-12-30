@@ -15,6 +15,13 @@ so everything you see is the game's native effect. It adds no models, textures o
 
 **Updating from 1.x? Do a [fresh install](#install).** This is a big update, so expect some bugs: see [Known issues](#known-issues).
 
+## What's new in 2.0.1
+
+- **People, animals and cars no longer vanish.** Overkill's hidden copy of you could take along whoever had hold of you. It is now made
+  while you are healthy and left alone, and anything that still goes along is put back.
+- **More runners.** Overkill now finds the game by its contents instead of by the file name Larp gives it. Runners other than Larp and
+  its forks are untested: please report how it goes.
+
 ## What's new in 2.0
 
 - **Jason and Lucia on their own terms.** A new page, **Overkill: Jason and Lucia**, sets how long the two of you take to
@@ -320,7 +327,7 @@ Kill Shot" camera (in the game's settings); lower its frequency if you get both.
 
 ## Requirements
 
-- GTA VI **1.0.2.1**, running under Larp or one of its forks (Larp More Better, for example).
+- GTA VI **1.0.2.1**, running under Larp or one of its forks (Larp More Better, for example). Other runners with VISE may work since 2.0.1, but are untested.
 - [**VISE**](https://github.com/letilav0/VISE/releases/latest), installed separately. Its own installer includes the VISE menu, where
   Overkill's settings are, and the overlay the setup needs. Overkill 2.0 was tested with VISE 0.9.9 on Larp More Better 0.8.1.
 - Overkill checks the game code it calls at startup. On any other build it turns
@@ -344,7 +351,7 @@ Kerosene is not supported in 2.0.
 The log (`vise.log`, next to the runner's `.exe`) should contain:
 
 ```text
-overkill 2.0.0: dismemberment signatures verified; tuning=ByWeapon kill_cam=1 dying=1
+overkill 2.0.1: dismemberment signatures verified; tuning=ByWeapon kill_cam=1 dying=1
 ```
 
 ## Known issues

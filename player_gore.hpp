@@ -8,7 +8,9 @@
 namespace player_gore {
 enum Mode { Off, OnDeath, LikeNpcs };
 using H = vise::NativeHandle;
-constexpr double kCopyKept = 60;    // an unused copy goes this long after you were last hurt (your clothes may change)
+constexpr double kCalm = 3;         // healthy and left alone this long: the moment for a copy
+constexpr double kCalmHurt = 30;    // not healthy, and none there yet
+constexpr double kLookAgain = 60;   // so often your clothes are compared with the copy's
 constexpr double kCutWaits = 8;     // a cut waits this long for the copy
 constexpr double kDeadWaits = 1.5;  // but not when it killed you: gore long after the blow looks wrong
 constexpr double kCoverLimit = 20;  // the screen is never kept black longer than this
@@ -23,13 +25,18 @@ struct Slot {
     uint64_t cut = 0;
     bool died = false;
     double hurt_at = -100, dead_at = 0;
+    look::Pieces wears;         // what you wore when the copy was taken
+    double looked_at = -100;    // and when that was last compared
 };
 Slot g_slots[3];
 struct Waiting { bool on = false; H ped{}; uint32_t id = 0, attacker = 0; uint64_t limbs = 0; cut_push::Push push{}; bool whole = false; double since = 0; } g_wait;
 H g_copy_of{};                      // who the copy being made is of
 H g_making{};                       // that copy, as soon as it is in the world
+bool g_said = false;                // that has been logged
 bool g_owed = false;                // a copy is still to be made: someone had hold of you
 double g_ready_next = 0;
+double g_calm_since = 0;            // since when nothing is going on with you
+int g_last_health = 0;
 int g_tries = 0;                    // attempts to get rid of a cut body
 enum Step { Rest, MoveIn, Moved, Remove, Fresh, Enter, Entered } g_step = Rest;
 double g_step_at = 0, g_next = 0;
@@ -128,15 +135,61 @@ void place(const H& h, const H& at)
 // people vanished right after one was made.
 bool held(const H& h)
 {
-    return g_inv.call<bool>(vise::natives::PED::GET_PED_IS_BEING_GRAPPLED, h) || g_inv.call<bool>(vise::natives::PED::GET_PED_IS_GRAPPLING, h);
+    return g_inv.call<bool>(vise::natives::PED::GET_PED_IS_BEING_GRAPPLED, h) || g_inv.call<bool>(vise::natives::PED::GET_PED_IS_GRAPPLING, h) || someone_has(h);
+}
+// Hanging on to something that a copy could be tied to as well: on top of a car, getting into one, attached to anything.
+bool on_something(const H& h)
+{
+    using namespace vise::natives;
+    return g_inv.call<bool>(ENTITY::IS_ENTITY_ATTACHED, h) || g_inv.call<bool>(PED::IS_PED_ON_VEHICLE, h, false) ||
+           g_inv.call<bool>(PED::IS_PED_GETTING_INTO_A_VEHICLE, h);
+}
+// The same for you, and for a moment after: a grab begins and ends a little apart on the two sides.
+double g_held_at = -100;
+bool held_lately(const H& you)
+{
+    if (held(you) || (!working() && on_something(you))) g_held_at = g_time; // (a respawn may seat you in a car: handled there)
+    return g_time >= g_held_at && g_time - g_held_at < .5;
 }
 // A copy waits high above you, frozen: out of sight whatever the game does with it.
+// Whatever the reason, nothing may go along with it: who and what was near is watched for a second after the first move, and if
+// anything went up too, both are put back and that copy stays where it is.
+struct Near { H h{}; vise::Vec3 at{}; };
+struct Move { H copy{}, free{}, stays{}; vise::Vec3 from{}; std::vector<Near> near_by; double since = -100; } g_move;
 void put_away(const H& h)
 {
-    if (held(player())) return; // hidden where it is until they let go
+    if (same(h, g_move.stays) || same(h, g_move.copy)) return;
+    if (!same(h, g_move.free)) {
+        if (held_lately(player()) || held(h) || on_something(h)) return; // hidden where it is until they let go, of the copy too
+        using namespace vise::natives;
+        std::vector<H> around;
+        near_ones(h, around);
+        g_move.copy = h;
+        g_move.since = g_time;
+        g_move.from = g_inv.call<vise::Vec3>(ENTITY::GET_ENTITY_COORDS, h, true);
+        g_move.near_by.clear();
+        for (const H& n : around) if (!same(n, player())) g_move.near_by.push_back({n, g_inv.call<vise::Vec3>(ENTITY::GET_ENTITY_COORDS, n, true)});
+    }
     auto p = g_inv.call<vise::Vec3>(vise::natives::ENTITY::GET_ENTITY_COORDS, player(), true);
     p.z += kAway;
     g_inv.invoke_void(vise::natives::ENTITY::SET_ENTITY_COORDS_NO_OFFSET, h, p, false, false, false, 0.f);
+}
+void watch_move()
+{
+    if (!g_move.copy.valid()) return;
+    using namespace vise::natives;
+    int back = 0;
+    for (const Near& n : g_move.near_by) {
+        if (!exists(n.h) || g_inv.call<vise::Vec3>(ENTITY::GET_ENTITY_COORDS, n.h, true).z < n.at.z + kAway / 2) continue;
+        if (!back++ && exists(g_move.copy)) g_inv.invoke_void(ENTITY::SET_ENTITY_COORDS_NO_OFFSET, g_move.copy, g_move.from, false, false, false, 0.f);
+        g_inv.invoke_void(ENTITY::SET_ENTITY_COORDS_NO_OFFSET, n.h, n.at, false, false, false, 0.f);
+    }
+    if (back) {
+        logf(VISE_LOG_INFO, "overkill: player gore: the copy took %d along: put back, and it stays here", back);
+        g_move.stays = g_move.copy;
+    } else if (g_time - g_move.since < 1 && g_time >= g_move.since) return;
+    else g_move.free = g_move.copy;
+    g_move.copy = {};
 }
 // The game makes a character's body where it last had them: far from here (you respawn elsewhere) it may never come.
 void tell_place(const H& record, const char* why)
@@ -283,14 +336,19 @@ Slot* slot_for(const H& ped)
 void copy_of(const H& ped)
 {
     if (body_double::busy() || !body_double::available() || health(ped) <= 1) return; // a copy of the dead is dead
-    g_owed = held(ped);
-    if (g_owed) return;
+    g_owed = held_lately(ped);
+    if (g_owed) {
+        if (g_cfg.log && !g_said) say("someone has hold of you, or you are on a car: no copy until that is over");
+        g_said = true;
+        return;
+    }
+    g_said = false;
     g_copy_of = ped;
     body_double::start(ped);
 }
 bool in_vehicle(const H& h) { return g_inv.call<bool>(vise::natives::PED::IS_PED_IN_ANY_VEHICLE, h, false); }
 
-// You were hurt and are still whole: the moment to take the copy.
+// You were hurt and are still whole: the last moment for a copy, if none is waiting yet (just loaded, or straight out of a car).
 void hurt(const H& you)
 {
     if (mode() == Off || working() || in_vehicle(you)) return;
@@ -339,6 +397,7 @@ void look(const H& you)
 // The game may show a copy again (its clothes come in late, a respawn, a load): kept hidden for as long as it is one.
 void keep_hidden()
 {
+    watch_move();
     const bool all = g_time >= g_hide_next || g_hide_next - g_time > 1;
     if (all) g_hide_next = g_time + .25;
     auto one = [&](const H& h, bool waiting) {
@@ -352,17 +411,34 @@ void keep_hidden()
     // (what you are about to move into is on stage, not hidden)
     if (g_step > Moved) { one(g_job.copy, true); one(g_job.ped, false); }
 }
-// Armed: one hit may kill you from here on, and then it is too late for a copy.
+// The copy is taken ahead of any trouble: while you are healthy, on foot and nobody and nothing has you. Once a minute your clothes
+// are compared, and only a new look means a new copy; the old one waits until that one is there.
 void ready(const H& you)
 {
     if (g_time < g_ready_next && g_ready_next - g_time < 20) return;
+    if (g_time - g_ready_next > 2) g_calm_since = g_time; // not looked at for a while (a load): judge from here
     g_ready_next = g_time + .5;
-    if (mode() == Off || working() || body_double::busy() || in_vehicle(you) || down(you) ||
-        (!g_owed && !g_inv.call<bool>(vise::natives::WEAPON::IS_PED_ARMED, you, int32_t(7)))) return;
+    using namespace vise::natives;
+    const int now = health(you);
+    const bool lost = now < g_last_health;
+    g_last_health = now;
+    if (mode() == Off || working() || g_faded || lost || in_vehicle(you) || down(you) || held_lately(you) ||
+        g_inv.call<bool>(PED::IS_PED_RAGDOLL, you) || g_inv.call<bool>(PED::IS_PED_CLIMBING, you)) g_calm_since = g_time;
+    if (mode() == Off || working() || body_double::busy() || in_vehicle(you) || down(you)) return;
     Slot* s = slot_for(you);
     if (!s || s->cut) return;
-    s->hurt_at = g_time;
-    if (!exists(s->copy)) { s->copy = {}; copy_of(you); }
+    const bool have = exists(s->copy);
+    if (!have) s->copy = {};
+    if (g_owed && !have) { copy_of(you); return; } // hurt in someone's hands without one: as soon as they let go
+    const double calm = g_time >= g_calm_since ? g_time - g_calm_since : 0;
+    const bool healthy = now * 10 >= g_inv.call<int32_t>(ENTITY::GET_ENTITY_MAX_HEALTH, you) * 9;
+    if (calm < (healthy ? kCalm : kCalmHurt) || (have && (!healthy || g_time - s->looked_at < kLookAgain))) return;
+    s->looked_at = g_time;
+    auto wears = look::worn(you);
+    if (have && (wears.empty() || s->wears.empty() || wears == s->wears)) return;
+    if (have) say("you look different: a new copy");
+    copy_of(you);
+    if (body_double::busy()) s->wears = std::move(wears);
 }
 int cut_now(Slot& s, uint32_t id, uint32_t attacker, uint64_t limbs, const cut_push::Push& push, bool whole)
 {
@@ -403,7 +479,8 @@ int submit(const H& ped, bool you, uint32_t id, uint32_t attacker, uint64_t limb
 
 void copies_tick(const H& you)
 {
-    if (body_double::busy() && held(g_copy_of) && body_double::cancel()) g_owed = true;
+    if (g_owed) held_lately(you); // when exactly they let go
+    if (body_double::busy() && held_lately(g_copy_of) && body_double::cancel()) g_owed = true;
     if (g_wait.on && g_owed && !body_double::busy() && same(you, g_wait.ped)) copy_of(you); // a cut waits: as soon as they let go
     if (body_double::busy()) {
         const uint64_t model = g_inv.call<uint64_t>(vise::natives::ENTITY::GET_ENTITY_MODEL, g_copy_of);
@@ -423,7 +500,7 @@ void copies_tick(const H& you)
                 put_away(made);
                 Slot* s = find(g_copy_of);
                 if (g_step == MoveIn && same(g_copy_of, g_job.ped)) g_job.copy = made;
-                else if (s && !s->copy.valid()) s->copy = made;
+                else if (s && !s->cut && s->ped.valid()) { remove(s->copy); s->copy = made; } // (a new look: the old one has waited until now)
                 else remove(made);
                 say("copy made");
             }
@@ -443,7 +520,7 @@ void copies_tick(const H& you)
         }
     }
     for (Slot& s : g_slots)
-        if (!s.cut && s.copy.valid() && !(g_wait.on && same(g_wait.ped, s.ped)) && g_time - s.hurt_at > kCopyKept) remove(s.copy);
+        if (!s.cut && s.copy.valid() && mode() == Off) remove(s.copy);
 }
 
 // A missing right hand holds nothing: the game keeps you from choosing a weapon until you have a whole body again (or die: the
@@ -765,6 +842,11 @@ void stop()
     remove(g_making);
     if (g_fresh.valid() && g_step == Fresh) remove(g_fresh);
     g_job = Slot{}; g_fresh = {}; g_wait = {}; g_ally = {}; g_rescue = {}; g_ride = {}; g_loose = {}; g_ground = {}; g_arms_at = 0;
+    g_held_at = -100;
+    g_calm_since = g_time;
+    g_last_health = 0;
+    g_move = {};
+    g_owed = g_said = false;
     g_step = Rest;
     g_cover = g_uncover = 0;
 }

@@ -12,7 +12,7 @@
 #include <vector>
 namespace fakeworld {
 struct Body { std::vector<uint64_t> wears{1,2,3}; double lit=0; uint64_t car=0; int seat=0; bool solid=true; float z=0; std::map<uint32_t,int> guns; bool safe=false; double seen=0; int health=150; int base=150; double times=1; int washed=0; unsigned parts=25; bool hidden=false; uint64_t model=1; uint64_t record=0; uint64_t cut=0; };
-struct World { double solid_at=0; bool held=false,grabs=false; int base=150; double times=1; std::map<uint64_t,std::vector<uint64_t>> record_wears; std::map<int,std::vector<uint64_t>> colls; std::map<int,double> loading; int next_coll=0; int puts=0; bool loader=true,loads=true; std::map<uint64_t,Body> peds; uint64_t you=1,partner=0,next=10; float speed=0; bool faded=false; bool pops=false,far=false; std::map<uint64_t,bool> told; int given=0; std::map<uint64_t,std::map<uint32_t,int>> owned; bool armed=false,two_hands=false; int fists=0; std::map<uint64_t,bool> no_choice; bool flag=true,lingers=false; int flags=0; bool spawns=true,screen=true,clones=true,refuse=false,vehicle=false,swap=false; bool naked=false; int removed=0,moves=0; double spawn_at=-1; uint64_t partner_set=0; } w;
+struct World { double solid_at=0; bool held=false,grabs=false,other_side=false,dog_grabs=false; uint64_t tied=0,drags=0; bool calm=false,limp=false; bool on_car=false,getting_in=false; int base=150; double times=1; std::map<uint64_t,std::vector<uint64_t>> record_wears; std::map<int,std::vector<uint64_t>> colls; std::map<int,double> loading; int next_coll=0; int puts=0; bool loader=true,loads=true; std::map<uint64_t,Body> peds; uint64_t you=1,partner=0,next=10; float speed=0; bool faded=false; bool pops=false,far=false; std::map<uint64_t,bool> told; int given=0; std::map<uint64_t,std::map<uint32_t,int>> owned; bool armed=false,two_hands=false; int fists=0; std::map<uint64_t,bool> no_choice; bool flag=true,lingers=false; int flags=0; bool spawns=true,screen=true,clones=true,refuse=false,vehicle=false,swap=false; bool naked=false; int removed=0,moves=0; double spawn_at=-1; uint64_t partner_set=0; } w;
 }
 using fakeworld::w;
 namespace vise {
@@ -58,6 +58,10 @@ struct Invoker {
    if(hash==ENTITY::DOES_ENTITY_EXIST) return has || h.lo==500;
    if(hash==ENTITY::IS_ENTITY_ON_SCREEN) return w.screen;
    if(hash==PED::GET_PED_IS_BEING_GRAPPLED) return w.held && h.lo==w.you;
+   if(hash==PED::IS_PED_CLIMBING) return !w.calm; // (busy, unless a test is about a quiet moment)
+   if(hash==PED::IS_PED_RAGDOLL) return w.limp;
+   if(hash==PED::IS_PED_ON_VEHICLE) return w.on_car && h.lo==w.you;
+   if(hash==PED::IS_PED_GETTING_INTO_A_VEHICLE) return w.getting_in && h.lo==w.you;
    if(hash==WEAPON::IS_PED_ARMED) return w.armed;
    if(hash==WEAPON::GET_CURRENT_PED_WEAPON) return true;
    if(hash==WEAPON::_IS_WEAPON_TWO_HANDED) return w.two_hands;
@@ -103,7 +107,7 @@ struct Invoker {
   if constexpr(sizeof...(A)==3) if(hash==WEAPON::SET_PED_AMMO_BY_TYPE) { [&](auto type,auto n,auto) { if constexpr(std::is_convertible_v<decltype(type),uint32_t> && std::is_convertible_v<decltype(n),int>) it->second.guns[uint32_t(type)-100]=int(n); }(a...); return; }
   // (the user saw a body at alpha 0: only the visibility switch hides one)
   if constexpr(sizeof...(A)>0) { auto on=[](auto v,auto...) { return v; }(a...); if constexpr(std::is_same_v<decltype(on),bool>) if(hash==ENTITY::SET_ENTITY_VISIBLE) it->second.hidden=!on;
-   if constexpr(std::is_same_v<decltype(on),vise::Vec3>) if(hash==ENTITY::SET_ENTITY_COORDS_NO_OFFSET) it->second.z=on.z; }
+   if constexpr(std::is_same_v<decltype(on),vise::Vec3>) if(hash==ENTITY::SET_ENTITY_COORDS_NO_OFFSET) { if(w.drags && h.lo==11) w.peds[w.drags].z+=on.z-it->second.z; it->second.z=on.z; } }
   if constexpr(sizeof...(A)>0) { auto first=[](auto v,auto...) { return v; }(a...); if constexpr(std::is_same_v<decltype(first),int>) { if(hash==ENTITY::SET_ENTITY_HEALTH) it->second.health=first; if(hash==PED::SET_PED_MAX_HEALTH) it->second.base=first; } }
   if(hash==PED::CLEAR_PED_BLOOD_DAMAGE) ++it->second.washed;
  }
@@ -114,6 +118,8 @@ void queue_aftermath(const vise::NativeHandle&,uint64_t,bool,bool alive,bool you
 uint64_t marked=0; void mark_cut(uint32_t,uint64_t limbs) { marked|=limbs; }
 float pushed=0;
 namespace game { enum { Head=0,LHand=3,LForearm=4,LUpperArm=5,RHand=6,RForearm=7,RUpperArm=8 }; int submit(uint32_t id,uint32_t,uint64_t limbs,const cut_push::Push& p) { pushed=p.v.x; auto it=w.peds.find(id); if(it==w.peds.end()) return 0; it->second.cut|=limbs; it->second.wears.push_back(666); return 1; } }
+bool someone_has(const vise::NativeHandle& h) { return (w.other_side && h.lo==w.you) || (w.tied && h.lo==w.tied); } // a hold that shows only on the one who has you
+void near_ones(const vise::NativeHandle& who,std::vector<vise::NativeHandle>& out) { for(auto& [id,p] : w.peds) if(id!=who.lo && p.z<50) out.push_back({id}); }
 namespace body_double {
 enum Status { Idle,Working,Done,Failed };
 vise::NativeHandle of{}; double at=0; bool on=false; uint64_t body=0; bool fresh=false;
@@ -124,7 +130,7 @@ void start(const vise::NativeHandle& h) { on=true; of=h; at=g_time; body=0; fres
 template<class F> void each_new(F f) { if(fresh) { fresh=false; f(vise::NativeHandle{body}); } }
 Status poll(vise::NativeHandle& made) {
  if(!on) return Idle;
- if(!body && w.clones) { if(w.peds[of.lo].health<=1) { on=false; return Failed; } fakeworld::Body b=w.peds[of.lo]; b.record=0; b.car=0; b.guns.clear(); b.health=130; b.parts=16; b.lit=0; b.seen=0; b.safe=false; w.peds[body=++w.next]=b; fresh=true; if(w.grabs) w.held=true; }
+ if(!body && w.clones) { if(w.peds[of.lo].health<=1) { on=false; return Failed; } fakeworld::Body b=w.peds[of.lo]; b.record=0; b.car=0; b.guns.clear(); b.health=130; b.parts=16; b.lit=0; b.seen=0; b.safe=false; w.peds[body=++w.next]=b; fresh=true; if(w.grabs) w.held=true; if(w.dog_grabs) w.other_side=true; }
  if(g_time-at<.3) return Working; on=false; if(!w.clones) return Failed; made={body}; return Done; }
 unsigned parts(const vise::NativeHandle& h) { return w.peds.count(h.lo) ? w.peds[h.lo].parts : 0; }
 }
@@ -179,14 +185,34 @@ int main()
  reset(); player_gore::hurt({1}); run(1); cut(hand); w.peds[1].health=0; run(3); w.peds[1].health=150; w.solid_at=g_time+60; black=0; run(30); check(black<20 && player_gore::cover()==0,"ground that never loads does not keep the screen black");
  // someone has hold of you: a copy made then could take them along
  reset(); w.held=true; player_gore::hurt({1}); run(3); check(w.peds.size()==1,"no copy is made while someone has hold of you"); w.held=false; run(1.5); check(w.peds.size()==2 && w.peds[11].z>=100,"but as soon as they let go");
- reset(); w.held=true; w.armed=true; run(3); check(w.peds.size()==1,"nor for being armed"); w.held=false; run(1.5); check(w.peds.size()==2,"that one comes afterwards too");
+ reset(); w.calm=true; w.held=true; run(9); check(w.peds.size()==1,"nor however long they hold you"); w.held=false; run(2); check(w.peds.size()==1,"nor at once when nothing happened"); run(3); check(w.peds.size()==2,"that one comes in the next quiet moment");
  reset(); w.held=true; check(cut(hand)==2,"a limb lost in their hands waits"); run(2); check(!w.peds[1].cut && w.peds.size()==1,"until they let go"); w.held=false; run(1); check(w.peds[1].cut==hand && w.peds.size()==2,"and then comes off");
  reset(); player_gore::hurt({1}); w.held=true; run(2); check(w.peds.size()==1,"grabbed before the game was asked: put off"); w.held=false; run(1.5); check(w.peds.size()==2,"not dropped");
  reset(); w.grabs=true; player_gore::hurt({1}); run(2); check(w.peds.size()==2 && w.peds[11].hidden && w.peds[11].z<100,"grabbed while it is being made: hidden, but not moved"); w.held=false; run(1); check(w.peds[11].z>=100,"until they let go");
+ // the user: "I got grabbed by a dog and the dog vanished like the guy who grabbed me"
+ reset(); w.other_side=true; player_gore::hurt({1}); run(3); check(w.peds.size()==1,"no copy while a dog has you, though only the dog says so"); w.other_side=false; run(2); check(w.peds.size()==2 && w.peds[11].z>=100,"it comes once the dog lets go");
+ reset(); w.other_side=true; player_gore::hurt({1}); run(1); w.other_side=false; run(.2); check(w.peds.size()==1,"not in the very moment it lets go"); run(1.5); check(w.peds.size()==2,"but soon after");
+ reset(); w.dog_grabs=true; player_gore::hurt({1}); run(2); check(w.peds.size()==2 && w.peds[11].hidden && w.peds[11].z<100,"a dog that grabs you while it is being made: hidden, not moved"); w.other_side=false; run(1.5); check(w.peds[11].z>=100,"until the dog lets go");
+ reset(); player_gore::hurt({1}); w.tied=11; run(3); check(w.peds.size()==2 && w.peds[11].hidden && w.peds[11].z<100,"a copy that came out tied to the dog is not moved either"); w.tied=0; run(1); check(w.peds[11].z>=100,"until it is free");
+ reset(); w.other_side=true; check(cut(hand)==2,"a limb the dog takes waits for the copy"); run(2); check(!w.peds[1].cut,"while it has you"); w.other_side=false; run(2); check(w.peds[1].cut==hand,"and comes off after");
+ // "is that why cars are vanishing?"
+ reset(); w.on_car=true; player_gore::hurt({1}); run(3); check(w.peds.size()==1,"no copy while you stand on a car"); w.on_car=false; run(2); check(w.peds.size()==2 && w.peds[11].z>=100,"it comes once you are off it");
+ reset(); w.getting_in=true; player_gore::hurt({1}); run(3); check(w.peds.size()==1,"none while you get into one"); w.getting_in=false; run(2); check(w.peds.size()==2,"but afterwards");
+ for(int times : {1,2}) { reset(); w.peds[700]={}; w.peds[700].z=3; w.peds[700].record=900; w.drags=700; player_gore::hurt({1}); run(times*2); check(w.peds[700].z==3 && w.peds[11].hidden && w.peds[11].z<100,"whatever else goes up with the copy is put back where it was, and it is not tried again"); }
+ reset(); w.peds[700]={}; w.peds[700].z=3; w.peds[700].record=900; player_gore::hurt({1}); run(3); check(w.peds[700].z==3 && w.peds[11].z>=100,"nothing tied to it: nobody else is touched");
  check(worst<=.051,"no copy is ever in sight for more than the frame it appears in");
  // the user's grenade: killed whole by the first hit
  reset(); run(1); w.peds[1].health=0; check(cut(1)<0 && !w.peds[1].cut,"killed whole with no copy: no gore"); run(3); check(w.peds.size()==1,"and never a copy of the dead");
- reset(); w.armed=true; run(1); check(w.peds.size()==2 && w.peds[11].hidden,"with a weapon out the copy is ready before anything happens"); run(90); check(w.peds.size()==2,"one, kept while armed");
+ // the user: "take a snapshot when theyre healthy every minute or so, and block the new snapshot if theyre currently occupied"
+ reset(); w.calm=true; run(2); check(w.peds.size()==1,"a quiet moment has to last a little"); run(3); check(w.peds.size()==2 && w.peds[11].hidden && w.peds[11].z>=100,"healthy and left alone: the copy is there before anything happens");
+ player_gore::hurt({1}); run(200); check(w.peds.size()==2 && w.peds.count(11),"the same one stays, hurt or not, minutes later");
+ w.peds[1].wears={1,2,4}; run(70); check(w.peds.size()==2 && !w.peds.count(11) && w.peds.rbegin()->second.wears==w.peds[1].wears,"other clothes: a new one within a minute or so, and the old one goes");
+ reset(); w.calm=true; run(6); w.peds[1].wears={7}; w.held=true; run(90); check(w.peds.size()==2 && w.peds.count(11),"other clothes while someone has you: the old one is kept"); w.held=false; run(70); check(w.peds.size()==2 && !w.peds.count(11),"and replaced afterwards");
+ for(int what=0;what<5;++what) { reset(); w.calm=true; (what==0?w.on_car:what==1?w.getting_in:what==2?w.limp:what==3?w.vehicle:w.other_side)=true; run(20); check(w.peds.size()==1,"none while you are on a car, getting in, falling, driving or held by a dog"); }
+ reset(); w.calm=true; for(int i=0;i<12;++i) { w.peds[1].health-=5; run(1); } check(w.peds.size()==1,"none while you keep getting hurt"); run(20); check(w.peds.size()==1,"nor right after, wounded"); run(15); check(w.peds.size()==2,"but if there is none at all, one after half a minute of peace");
+ reset(); w.calm=true; run(6); w.peds[1].wears={7}; w.peds[1].health=60; run(120); check(w.peds.count(11)==1,"wounded: the healthy one is not replaced");
+ reset(); w.calm=true; run(6); w.held=true; check(cut(hand)==1 && w.peds[1].cut==hand,"with a copy waiting a limb comes off at once, even in someone's hands");
+ reset(); w.calm=true; run(6); w.on_car=true; w.peds[1].health=0; check(cut(hand)==1,"and when the hit on a car kills you");
  w.peds[1].health=0; check(cut(127)==1 && w.peds[1].cut==127,"so a grenade that kills at once blows you up at once");
  w.lingers=true; run(3); w.armed=false; w.peds[1].health=150; run(6);
  check(w.you!=1 && w.peds[w.you].record==101 && w.peds[w.you].health==150 && !w.peds[w.you].cut && w.peds.size()==1,"and you come back whole and alive, even where something still kills"); w.lingers=false;
@@ -202,7 +228,7 @@ int main()
  check(w.you==1 && player_gore::cover()==0 && black<3,"if the game refuses the move the screen clears and is not blacked out over and over");
  w.refuse=false; run(20); check(w.you!=1 && !w.peds[w.you].cut && w.peds.size()==1,"and it is tried again later");
 
- reset(); player_gore::hurt({1}); run(1); check(w.peds.size()==2,"a copy waits"); run(61); check(w.peds.size()==1 && w.you==1,"an unused copy goes after a minute");
+ reset(); player_gore::hurt({1}); run(1); check(w.peds.size()==2,"a copy waits"); run(61); check(w.peds.size()==2 && w.you==1,"and keeps waiting"); g_cfg.player_gore=0; run(1); check(w.peds.size()==1,"it goes when gore on you is switched off");
  reset(); g_cfg.player_gore=0; player_gore::hurt({1}); run(1); check(w.peds.size()==1 && cut(1)<0 && !w.peds[1].cut,"switched off: no copies and no cuts");
  reset(); player_gore::hurt({1}); run(1); cut(hand); w.peds[1].health=0; run(3); w.peds[1].health=150; w.peds[1].car=500; w.peds[1].seat=-1; run(8);
  { const auto& p=w.peds[w.you]; check(w.you!=1 && p.record==101 && !p.cut && p.car==500 && p.seat==-1 && p.solid && w.peds.size()==1 && player_gore::cover()==0,"respawned at the wheel of a car: the new body has that seat"); }

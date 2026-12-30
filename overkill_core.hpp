@@ -59,7 +59,7 @@
 
 namespace overkill {
 
-inline constexpr const char* kVersion = "2.0.0";
+inline constexpr const char* kVersion = "2.0.1";
 
 namespace {
 
@@ -241,7 +241,7 @@ bool rd(uintptr_t addr, T& out)
     return addr > 0x10000 && safe_copy(&out, reinterpret_cast<const void*>(addr), sizeof(T));
 }
 
-uintptr_t find_image_base()
+uintptr_t find_named_image()
 {
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, GetCurrentProcessId());
     if (snap == INVALID_HANDLE_VALUE) return 0;
@@ -308,11 +308,58 @@ bool matches(uintptr_t at, const uint8_t (&want)[N])
     return safe_copy(got, reinterpret_cast<const void*>(at), N) && std::memcmp(got, want, N) == 0;
 }
 
+bool is_game(uintptr_t base)
+{
+    return base && matches(base + ctor_rva, ctor_sig) && matches(base + execute_rva, execute_sig) &&
+           matches(base + mask_helper_rva, mask_sig) && matches(base + 0x033A8EDD, force_sig);
+}
 bool verify()
 {
-    available = g_base && matches(g_base + ctor_rva, ctor_sig) && matches(g_base + execute_rva, execute_sig) &&
-                matches(g_base + mask_helper_rva, mask_sig) && matches(g_base + 0x033A8EDD, force_sig);
+    available = is_game(g_base);
     return available;
+}
+
+// Where the game is, whatever the runner calls it: Larp loads a file of its own naming, others use another name or put the game
+// into plain memory with no file at all. Known by the size and date in its header (as VISE does), or by its code if a runner
+// has wiped the header; the code decides when there is more than one.
+constexpr uint32_t image_bytes = 184995840, image_date = 0x6AF783D4;
+bool readable(const MEMORY_BASIC_INFORMATION& m)
+{
+    return m.State == MEM_COMMIT && !(m.Protect & (PAGE_GUARD | PAGE_NOACCESS)) && (m.Protect & 0xFF) != PAGE_EXECUTE;
+}
+bool game_header(uintptr_t at, size_t room)
+{
+    IMAGE_DOS_HEADER dos{};
+    IMAGE_NT_HEADERS64 nt{};
+    if (room < sizeof dos || !rd(at, dos) || dos.e_magic != IMAGE_DOS_SIGNATURE || dos.e_lfanew < int(sizeof dos) ||
+        size_t(dos.e_lfanew) + sizeof nt > room || !rd(at + dos.e_lfanew, nt)) return false;
+    return nt.Signature == IMAGE_NT_SIGNATURE && nt.OptionalHeader.Magic == IMAGE_NT_OPTIONAL_HDR64_MAGIC &&
+           nt.OptionalHeader.SizeOfImage == image_bytes && nt.FileHeader.TimeDateStamp == image_date;
+}
+uintptr_t find_image_base(const char*& how)
+{
+    how = "by name";
+    if (const uintptr_t named = find_named_image()) return named;
+    uintptr_t header_only = 0;
+    MEMORY_BASIC_INFORMATION m{};
+    for (uintptr_t at = 0x10000; at < 0x7FFFFFFF0000 && VirtualQuery(reinterpret_cast<void*>(at), &m, sizeof m) == sizeof m && m.RegionSize;) {
+        const uintptr_t base = reinterpret_cast<uintptr_t>(m.BaseAddress), next = base + m.RegionSize;
+        if (next <= at) break;
+        if (readable(m)) {
+            if (game_header(base, m.RegionSize)) {
+                how = "by its header";
+                if (is_game(base)) return base;
+                if (!header_only) header_only = base;
+            } else if (m.AllocationBase == m.BaseAddress) { // (the code is only looked at where the same block has some)
+                MEMORY_BASIC_INFORMATION code{};
+                if (VirtualQuery(reinterpret_cast<void*>(base + ctor_rva), &code, sizeof code) == sizeof code && readable(code) &&
+                    code.AllocationBase == m.AllocationBase && is_game(base)) { how = "by its code"; return base; }
+            }
+        }
+        at = next;
+    }
+    how = "by its header";
+    return header_only;
 }
 
 struct Pool {
@@ -1842,6 +1889,8 @@ std::string weapon_key(int w) { return std::string("Weapon.") + kWeapons[w].name
 
 // How one part of someone moves against an animal's jaws.
 void mark_cut(uint32_t id, uint64_t limbs); // the scan's record of what is gone
+bool someone_has(const vise::NativeHandle& who); // a person or an animal holds or is at them, asked from the other side
+void near_ones(const vise::NativeHandle& who, std::vector<vise::NativeHandle>& out); // people, animals and cars around them
 #include "body_double.hpp"
 #include "look.hpp"
 #include "player_gore.hpp"
@@ -2399,6 +2448,57 @@ void grip_tick()
                  off ? off->name : "nothing", !off ? "" : result == 1 ? also ? " comes off, and what the bite had earned" : " comes off" : result == 2 ? " comes off in a moment" : " stays on");
         if (g_cfg.log && measured) logf(VISE_LOG_INFO, "overkill: hold measured: %s %.2f, next limb %.2f (lower is steadier)", had->name, score, next < 1e8f ? next : -1.f);
     }
+}
+
+// Who has hold of someone, asked from the other side: with an animal's grab the game may tell only there. An animal close by in
+// the middle of an attack counts as well: its grab may be about to begin.
+constexpr float kBiteNear = 4.f;
+bool someone_has(const vise::NativeHandle& who)
+{
+    using namespace vise::natives;
+    struct Seen { vise::NativeHandle who{}; double at = -1; bool has = false; };
+    static Seen seen[2]; // you and your copy: asked every frame while a copy is made
+    static int next = 0;
+    auto same = [](const vise::NativeHandle& a, const vise::NativeHandle& b) { return a.lo == b.lo && a.hi == b.hi; };
+    for (const Seen& s : seen) if (same(s.who, who) && g_time >= s.at && g_time - s.at < .05) return s.has;
+    bool has = false;
+    const auto at = g_inv.call<vise::Vec3>(ENTITY::GET_ENTITY_COORDS, who, true);
+    for (const Tracked& t : g_peds) {
+        if (!t.id || !t.self.valid()) continue;
+        if (same(t.self, who)) {
+            if (t.grip.by.valid() && (t.grip.grabbed > 0 || t.grip.shook)) { has = true; break; }
+            continue;
+        }
+        if (player_gore::spare(t.self) || !g_inv.call<bool>(ENTITY::DOES_ENTITY_EXIST, t.self)) continue;
+        if (g_inv.call<bool>(PED::GET_PED_IS_GRAPPLING, t.self) && same(g_inv.call<vise::NativeHandle>(PED::_GET_PED_GRAPPLER, t.self), who)) { has = true; break; }
+        if (!t.animal || g_inv.call<int32_t>(ENTITY::GET_ENTITY_HEALTH, t.self) <= 0) continue;
+        const auto p = g_inv.call<vise::Vec3>(ENTITY::GET_ENTITY_COORDS, t.self, true);
+        const float x = p.x - at.x, y = p.y - at.y, z = p.z - at.z;
+        if (x * x + y * y + z * z <= kBiteNear * kBiteNear && g_inv.call<bool>(PED::IS_PED_PERFORMING_MELEE_ACTION, t.self, int32_t(-1), int32_t(0))) { has = true; break; }
+    }
+    seen[next] = {who, g_time, has};
+    next ^= 1;
+    return has;
+}
+
+// People and animals within reach, and the cars right around: whatever could be hanging on to someone.
+void near_ones(const vise::NativeHandle& who, std::vector<vise::NativeHandle>& out)
+{
+    using namespace vise::natives;
+    auto add = [&](const vise::NativeHandle& h) {
+        if (!h.valid() || (h.lo == who.lo && h.hi == who.hi)) return;
+        for (const auto& o : out) if (o.lo == h.lo && o.hi == h.hi) return;
+        out.push_back(h);
+    };
+    const auto at = g_inv.call<vise::Vec3>(ENTITY::GET_ENTITY_COORDS, who, true);
+    for (const Tracked& t : g_peds) {
+        if (!t.id || !t.self.valid() || player_gore::spare(t.self) || !g_inv.call<bool>(ENTITY::DOES_ENTITY_EXIST, t.self)) continue;
+        const auto p = g_inv.call<vise::Vec3>(ENTITY::GET_ENTITY_COORDS, t.self, true);
+        const float x = p.x - at.x, y = p.y - at.y, z = p.z - at.z;
+        if (x * x + y * y + z * z <= 8.f * 8.f) add(t.self);
+    }
+    constexpr float kAround[][2] = {{0, 0}, {5, 0}, {-5, 0}, {0, 5}, {0, -5}}; // (the game only tells the closest one)
+    for (const auto& a : kAround) add(g_inv.call<vise::NativeHandle>(VEHICLE::GET_CLOSEST_VEHICLE, vise::Vec3{at.x + a[0], at.y + a[1], at.z}, 6.f, uint64_t(0), int32_t(0)));
 }
 
 // Animals leave someone alone who is down and alive after losing a limb. A grab in progress is finished first.
@@ -4786,7 +4886,7 @@ inline void ini_beside(HMODULE module, char* out, size_t size)
     WideCharToMultiByte(CP_ACP, 0, p.c_str(), -1, out, static_cast<int>(size), nullptr, nullptr);
 }
 
-// image_base 0: find larp-image-*.dll. Returns false (and logs why) if Overkill cannot run.
+// image_base 0: find the game (find_image_base). Returns false (and logs why) if Overkill cannot run.
 // bundled: a plugin that builds this file in. host_owns_timer: that host lifts the engine's minimum slowed step
 // itself, asking kill_cam_running(); otherwise the running copy does it.
 inline bool start(const vise_host_api_v1* host, uintptr_t image_base, const char* ini_path, bool bundled,
@@ -4800,17 +4900,19 @@ inline bool start(const vise_host_api_v1* host, uintptr_t image_base, const char
     if (GetFileAttributesA(g_ini) == INVALID_FILE_ATTRIBUTES) save_config();
     g_ini_seen = ini_stamp();
     const char* who = bundled ? "overkill (bundled)" : "overkill";
-    g_base = image_base ? image_base : find_image_base();
+    const char* how = "given";
+    g_base = image_base ? image_base : game::find_image_base(how);
     if (!g_base) {
-        logf(VISE_LOG_ERROR, "%s: game image not found; disabled", who);
+        logf(VISE_LOG_ERROR, "%s: game image not found (GTA VI 1.0.2.1); disabled", who);
         return false;
     }
-    for (const auto& l : places::kLists) // before the game gets that far
-        logf(VISE_LOG_INFO, "%s: room for script-made things, %s to %u: %s", who, l.name, l.want, places::raise(g_base, l));
+    logf(VISE_LOG_INFO, "%s: game found %s at %p", who, how, reinterpret_cast<void*>(g_base));
     if (!game::verify()) {
         logf(VISE_LOG_ERROR, "%s: game code differs from 1.0.2.1 (dismemberment signatures); disabled", who);
         return false;
     }
+    for (const auto& l : places::kLists) // before the game gets that far
+        logf(VISE_LOG_INFO, "%s: room for script-made things, %s to %u: %s", who, l.name, l.want, places::raise(g_base, l));
     if (!bundled) SetEnvironmentVariableW(kStandaloneMarker, L"1");
     g_own_timer = !bundled || !host_owns_timer;
     if (!bundled) fine_time::install();

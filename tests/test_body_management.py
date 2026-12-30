@@ -59,7 +59,12 @@ assert "cause_drop" not in source and "t.drop" not in source and source.count("c
 vswhere = Path(os.environ["ProgramFiles(x86)"]) / "Microsoft Visual Studio/Installer/vswhere.exe"
 vs = subprocess.check_output([str(vswhere), "-latest", "-products", "*", "-requires",
                               "Microsoft.VisualStudio.Component.VC.Tools.x86.x64", "-property", "installationPath"], text=True).strip()
-test_names = ["body_management", "impact_rules", "vehicle_impacts", "ini_path", "slowmo", "impact_menu", "gore_aftermath", "animal_scan", "gore_life", "player_gore", "black_window", "cut_push", "wounds", "mortal_hits", "places", "menu_values", "tunings"]
+(out / "holds_under_test.hpp").write_text(source[source.index("constexpr float kBiteNear"):source.index("// Animals leave someone alone who is down and alive")])
+(out / "find_game_under_test.hpp").write_text(source[source.index("bool safe_copy("):source.index("// ------------------------------------------------------------------ game ABI")]
+    + "namespace game {\n" + source[source.index("constexpr uintptr_t ctor_rva"):source.index("constexpr uintptr_t entity_to_handle_rva")]
+    + source[source.index("constexpr uint8_t ctor_sig[]"):source.index("struct alignas(16) Request {")] + "bool available = false;\n"
+    + source[source.index("template <size_t N>\nbool matches("):source.index("struct Pool {")] + "}\n")
+test_names = ["body_management", "impact_rules", "vehicle_impacts", "ini_path", "slowmo", "impact_menu", "gore_aftermath", "animal_scan", "gore_life", "player_gore", "black_window", "cut_push", "wounds", "mortal_hits", "places", "menu_values", "tunings", "holds", "find_game"]
 # the compiler's environment once, then every test compiled and run on its own, a few at a time
 setup = out / "compiler-env.cmd"
 setup.write_text('@echo off\ncall "' + vs + '\\VC\\Auxiliary\\Build\\vcvars64.bat" >nul 2>nul\nset\n')
