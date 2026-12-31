@@ -55,7 +55,7 @@ using vise::game::joaat32;
 #include "wound_parts_under_test.hpp"
 #include "limb_group_under_test.hpp"
 const BonePart* hit_part(const vise::NativeHandle&,uint32_t&) { return fake.part<0?nullptr:&kBones[fake.part]; }
-bool spared(const vise::NativeHandle&,vise::NativeHandle,vise::NativeHandle) { return fake.story; }
+bool spared(const vise::NativeHandle&,vise::NativeHandle,vise::NativeHandle,bool=true,const char* =nullptr) { return fake.story; }
 namespace player_gore { enum { Off,OnDeath,LikeNpcs }; int mode() { return g_cfg.enabled?g_cfg.player_gore:Off; } bool swapping=false; bool working() { return swapping; } bool spare(const vise::NativeHandle& h) { return h.lo==77; } }
 namespace vehicle_impacts { enum class Event { None,Occupant,VehicleStrike,World }; Event now=Event::None; bool bone=false; Event event_for(uint32_t) { return now; } bool vehicle_bone(uint32_t) { return bone; } }
 #include "wounds.hpp"

@@ -79,7 +79,10 @@ void tick()
         // You and your companion as player gore says (never, the killing blow, or every hit), with dismemberment off too;
         // story characters never, like the cuts.
         if (player_gore::spare(h)) continue;
-        if (lead ? g_cfg.player_gore == player_gore::Off || (g_cfg.player_gore == player_gore::OnDeath && now > 1) : spared(h, partner, player)) continue;
+        // logged for a script's ped: a wound of 5% of max health or more every time, a smaller one when the answer changes
+        const char* asked = !g_cfg.log || lead ? nullptr
+            : drop * 20 >= (std::max)(1, g_inv.call<int32_t>(vise::natives::ENTITY::GET_ENTITY_MAX_HEALTH, h)) ? "wound" : "small wound";
+        if (lead ? g_cfg.player_gore == player_gore::Off || (g_cfg.player_gore == player_gore::OnDeath && now > 1) : spared(h, partner, player, true, asked)) continue;
         const bool by_ped = g_inv.call<bool>(vise::natives::ENTITY::HAS_ENTITY_BEEN_DAMAGED_BY_ANY_PED, h);
         const bool by_vehicle = g_inv.call<bool>(vise::natives::ENTITY::HAS_ENTITY_BEEN_DAMAGED_BY_ANY_VEHICLE, h);
         const bool by_object = g_inv.call<bool>(vise::natives::ENTITY::HAS_ENTITY_BEEN_DAMAGED_BY_ANY_OBJECT, h);

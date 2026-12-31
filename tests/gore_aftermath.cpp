@@ -82,6 +82,7 @@ bool bone_position(vise::NativeHandle h,uint32_t bone,vise::Vec3& p) {
  if(h.lo==99) { const float a=lying()/57.29578f, r=bone==joaat32("SKEL_Head")?.6f:0; p={5+r*std::cos(a),5+r*std::sin(a),fake.up?.9f:0.f}; return true; }
  p={bone==fake.bone?0.f:20.f,0,bone!=joaat32("SKEL_Pelvis")?0.f:fake.up?.9f:.2f}; return true; }
 bool spared(vise::NativeHandle) { return fake.protected_ped; }
+void owned_forget(const vise::NativeHandle&) {} // mission characters: none here
 void spill(vise::NativeHandle,vise::Vec3,bool,int) {}
 #include "gore_aftermath_under_test.hpp"
 int main()

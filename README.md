@@ -31,7 +31,11 @@ so everything you see is the game's native effect. It adds no models, textures o
   lose your head and you die at once. Without a right
   hand you can't hold a weapon; without a left one, none that takes both hands.
 - **Character protection.** You and your companion lose limbs only with *Gore on you* on (off by default). Otherwise the player, the other protagonist and the game's persistent cast
-  are always protected from Overkill's dismemberment and bleed-out. There are no switches to disable this.
+  are always protected from Overkill's dismemberment and bleed-out. So are the people a running game script owns (an
+  ally, a hostage, someone you have to save), but only from damage someone else does and only while they have never
+  hated you or fought you: your own hits (or your car's) cut them as anyone, and an enemy who goes down or dies stays
+  eligible. Kyle in the Strangers and Freaks job *Buddy?* no longer loses his head to the police while you hide.
+  Script-owned peds left alone this way also get no crash injuries or wounds. There are no switches to disable this.
   Old `SpareCompanions` and `SpareStoryCharacters` values are ignored, including in presets. Ordinary peds remain eligible
   for dismemberment, alive or dead, even if the game reports they cannot take damage or they share your group.
 - **Car crashes and hard impacts.** A new page, **Overkill: Crashes and impacts**, in three groups:
